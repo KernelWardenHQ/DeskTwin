@@ -13,5 +13,15 @@
 
   <ItemGroup>
     <PackageReference Include="Microsoft.WindowsAppSDK" Version="2.5.1" />
+    <PackageReference Include="Microsoft.Graphics.Win2D" Version="1.3.2" />
+  </ItemGroup>
+
+  <!-- خط Lora المدمج (ثيما الشفق وEmber) — بيتنسخ جنب التطبيق
+       وبيتقرأ بعنوان ms-appx. الشرط بيخلي البناء يكمل عادي لو
+       الملف مش موجود، والثيمات بترجع للخط الافتراضي بهدوء. -->
+  <ItemGroup>
+    <Content Include="Lora.ttf" Condition="Exists('Lora.ttf')">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
   </ItemGroup>
 </Project>

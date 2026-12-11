@@ -24,6 +24,8 @@ class DeskTwinPreferences(private val context: Context) {
         private val THEME_MODE = stringPreferencesKey("theme_mode")
         private val THEME_PRESET = stringPreferencesKey("theme_preset")
         private val REDUCE_MOTION = booleanPreferencesKey("reduce_motion")
+        private val AUTO_START_UPLOADS = booleanPreferencesKey("auto_start_uploads")
+        private val ANIMATION_LEVEL = stringPreferencesKey("animation_level")
         private val LANGUAGE = stringPreferencesKey("language")
         private val INTRO_VIDEO_URI = stringPreferencesKey("intro_video_uri")
         private val INTRO_MODE = stringPreferencesKey("intro_mode")
@@ -47,6 +49,8 @@ class DeskTwinPreferences(private val context: Context) {
         }.toMap()
     }
     val reduceMotion: Flow<Boolean> = context.deskTwinPrefs.data.map { it[REDUCE_MOTION] ?: false }
+    val autoStartUploads: Flow<Boolean> = context.deskTwinPrefs.data.map { it[AUTO_START_UPLOADS] ?: false }
+    val animationLevel: Flow<String> = context.deskTwinPrefs.data.map { it[ANIMATION_LEVEL] ?: "full" }
     val language: Flow<String> = context.deskTwinPrefs.data.map { it[LANGUAGE] ?: "en" }
     val introVideoUri: Flow<String?> = context.deskTwinPrefs.data.map { it[INTRO_VIDEO_URI] }
     val introMode: Flow<String> = context.deskTwinPrefs.data.map { it[INTRO_MODE] ?: "auto" }
@@ -66,6 +70,8 @@ class DeskTwinPreferences(private val context: Context) {
         }
     }
     suspend fun saveReduceMotion(value: Boolean) = context.deskTwinPrefs.edit { it[REDUCE_MOTION] = value }
+    suspend fun saveAutoStartUploads(value: Boolean) = context.deskTwinPrefs.edit { it[AUTO_START_UPLOADS] = value }
+    suspend fun saveAnimationLevel(value: String) = context.deskTwinPrefs.edit { it[ANIMATION_LEVEL] = value }
     suspend fun saveLanguage(value: String) = context.deskTwinPrefs.edit { it[LANGUAGE] = value }
     suspend fun saveIntroVideoUri(value: String) = context.deskTwinPrefs.edit { it[INTRO_VIDEO_URI] = value }
     suspend fun clearIntroVideoUri() = context.deskTwinPrefs.edit { it.remove(INTRO_VIDEO_URI) }

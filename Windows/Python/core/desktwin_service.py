@@ -566,7 +566,10 @@ class DeskTwinService:
                     # الملف اتمسح أو اتحرك بين وقت الطلب ووقت الموافقة -
                     # مفيش حاجة نسميها، والـ approval لازم يتحل (مش يفضل
                     # pending للأبد) عشان المستخدم يشوف إن الطلب انتهى.
-                    self.db.resolve_approval(approval_id, approved=True)
+                    # بيتحل كـ 'failed' مش 'approved': الموافقة حصلت لكن
+                    # التنفيذ فشل، وتسجيله approved كان بيكذب على السجل
+                    # وعلى واجهة الموبايل اللي بتقرأ الحالة.
+                    self.db.resolve_approval(approval_id, approved=False, status="failed")
                     return {"success": False, "error": "الملف مش موجود على الكمبيوتر (اتمسح أو اتحرك قبل الموافقة)"}
                 new_path = os.path.join(os.path.dirname(file_path), new_name)
                 os.rename(file_path, new_path)

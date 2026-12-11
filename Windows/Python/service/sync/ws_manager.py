@@ -51,14 +51,21 @@ class ConnectionManager:
             self._connections = [(ws, t, channel) for ws, t, channel in self._connections if ws is not websocket]
             self._binary_transfer_connections.discard(websocket)
 
-    async def broadcast_json(self, data: dict) -> int:
+    async def broadcast_json(self, data: dict, token_validator=None) -> int:
         """
         بتبعت لكل الاتصالات المفتوحة حاليًا. لو اتصال معين وقع أو حصل فيه
         خطأ وقت البعت، بنشيله من القائمة بدل ما نسيبه يعطل باقي الاتصالات
         أو يرمي استثناء يوقف العملية كلها.
+
+        token_validator (اختياري): دالة بتتحقق إن توكن الاتصال لسه موثوق
+        وقت الإرسال. من غيرها، جهاز اتسحبت ثقته وهو متصل كان بيكمل يستلم
+        البث (زي رسائل المحادثة اليدوية) لحد ما يقفل الاتصال بنفسه.
         """
         with self._lock:
-            targets = [ws for ws, _, channel in self._connections if channel == "control"]
+            targets = [
+                ws for ws, token, channel in self._connections
+                if channel == "control" and (token_validator is None or token_validator(token))
+            ]
 
         dead: list[WebSocket] = []
         payload = json.dumps(data, ensure_ascii=False)

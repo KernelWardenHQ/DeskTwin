@@ -28,6 +28,24 @@ public sealed class PhoneFilesPage : Page
     private readonly StackPanel _rows = new() { Spacing = 8 };
     private readonly StackPanel _activeTransfers = new() { Spacing = 8 };
     private readonly Border _activeTransfersCard = WinUIHelpers.Card();
+    private readonly StackPanel _pendingUploadsPanel = new() { Spacing = 8 };
+    private readonly Border _pendingUploadsCard = WinUIHelpers.Card();
+    private readonly TextBlock _pendingUploadsTitle = new() { FontWeight = Microsoft.UI.Text.FontWeights.SemiBold };
+    private readonly CheckBox _autoStartUploads = new() { Content = WinUIStrings.Translate("بدء الإرسال تلقائيًا", "Start sending automatically") };
+    private readonly Button _approveAllUploads = new() { Content = WinUIStrings.Translate("الموافقة على الكل وبدء الإرسال", "Approve all and start sending") };
+    private readonly StackPanel _pendingUploadRows = new() { Spacing = 8 };
+    private readonly List<PendingPhoneUpload> _pendingUploads = new();
+    private readonly SemaphoreSlim _uploadSlots = new(10, 10);
+
+    private enum PendingUploadState { Waiting, Sending }
+
+    private sealed class PendingPhoneUpload
+    {
+        public StorageFile File { get; init; } = null!;
+        public string Destination { get; init; } = "";
+        public long SizeBytes { get; init; }
+        public PendingUploadState State { get; set; } = PendingUploadState.Waiting;
+    }
     private readonly ScrollViewer _scroll;
     private readonly Button _pasteButton = new() { Content = WinUIStrings.Translate("لصق", "Paste"), IsEnabled = false };
     private string? _copiedPath;
@@ -58,6 +76,7 @@ public sealed class PhoneFilesPage : Page
             RowSpacing = 12,
             Background = WinUIHelpers.Brush("AppBackground"),
         };
+        root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
@@ -125,13 +144,30 @@ public sealed class PhoneFilesPage : Page
                 _status.Text = WinUIStrings.Translate("اسحب ملفات فقط؛ المجلدات غير مدعومة.", "Drop files only; folders are not supported.");
                 return;
             }
-            await UploadFilesAsync(items.OfType<StorageFile>().ToList());
+            await EnqueueUploadsAsync(items.OfType<StorageFile>().ToList());
         };
         Grid.SetRow(dropTarget, 2); root.Children.Add(dropTarget);
 
+        _pendingUploadsCard.Visibility = Visibility.Collapsed;
+        var pendingHeader = new Grid { ColumnSpacing = 8 };
+        pendingHeader.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        pendingHeader.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        pendingHeader.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        pendingHeader.Children.Add(_pendingUploadsTitle);
+        _autoStartUploads.VerticalAlignment = VerticalAlignment.Center;
+        Grid.SetColumn(_autoStartUploads, 1);
+        pendingHeader.Children.Add(_autoStartUploads);
+        _approveAllUploads.Click += (_, _) => ApproveAllPendingUploads();
+        Grid.SetColumn(_approveAllUploads, 2);
+        pendingHeader.Children.Add(_approveAllUploads);
+        _pendingUploadsPanel.Children.Add(pendingHeader);
+        _pendingUploadsPanel.Children.Add(_pendingUploadRows);
+        _pendingUploadsCard.Child = _pendingUploadsPanel;
+        Grid.SetRow(_pendingUploadsCard, 3); root.Children.Add(_pendingUploadsCard);
+
         _activeTransfersCard.Visibility = Visibility.Collapsed;
         _activeTransfersCard.Child = _activeTransfers;
-        Grid.SetRow(_activeTransfersCard, 3); root.Children.Add(_activeTransfersCard);
+        Grid.SetRow(_activeTransfersCard, 4); root.Children.Add(_activeTransfersCard);
 
         var filters = new Grid { ColumnSpacing = 8 };
         filters.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
@@ -147,7 +183,7 @@ public sealed class PhoneFilesPage : Page
         _sort.SelectionChanged += (_, _) => _ = ReloadAfterFilterChangeAsync();
         Grid.SetColumn(_sort, 1);
         filters.Children.Add(_sort);
-        Grid.SetRow(filters, 4); root.Children.Add(filters);
+        Grid.SetRow(filters, 5); root.Children.Add(filters);
 
         var pathRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
         var up = new Button { Content = WinUIStrings.Translate("↑ المجلد الأعلى", "↑ Parent folder") };
@@ -155,7 +191,7 @@ public sealed class PhoneFilesPage : Page
         var refresh = new Button { Content = "تحديث" };
         refresh.Click += async (_, _) => await LoadAsync(_path.Text);
         pathRow.Children.Add(up); pathRow.Children.Add(refresh); pathRow.Children.Add(_status);
-        Grid.SetRow(pathRow, 5); root.Children.Add(pathRow);
+        Grid.SetRow(pathRow, 6); root.Children.Add(pathRow);
 
         _scroll = new ScrollViewer
         {
@@ -163,7 +199,7 @@ public sealed class PhoneFilesPage : Page
             Background = WinUIHelpers.Brush("AppBackground"),
             Content = _rows,
         };
-        Grid.SetRow(_scroll, 6); root.Children.Add(_scroll);
+        Grid.SetRow(_scroll, 7); root.Children.Add(_scroll);
         Content = root;
         _ = RefreshActiveTransfersAsync();
         if (state?.ShowingTrash == true) _ = ShowTrashAsync();
@@ -789,42 +825,110 @@ public sealed class PhoneFilesPage : Page
 
     private async Task UploadAsync()
     {
-        if (!TryBeginOperation(WinUIStrings.Translate("اختَر ملفات لإرسالها للهاتف…", "Choose files to send to your phone…"))) return;
         try
         {
             var picker = new FileOpenPicker();
             picker.FileTypeFilter.Add("*");
             InitializeWithWindow.Initialize(picker, WindowNative.GetWindowHandle(App.MainWindowInstance!));
             var files = await picker.PickMultipleFilesAsync();
-            await UploadFilesAsync(files, operationStarted: true);
+            await EnqueueUploadsAsync(files);
         }
         catch (Exception ex) { _status.Text = WinUIStrings.Translate("تعذر إرسال الملف: ", "Could not send the file: ") + WinUIStrings.SafeMessage(ex.Message, "راجع سجل التشخيص لمزيد من التفاصيل.", "See diagnostics for details."); }
-        finally { _operationBusy = false; }
     }
 
-    private async Task UploadFilesAsync(IReadOnlyList<StorageFile> files, bool operationStarted = false)
+    // قائمة إرسال الهاتف: الملفات المختارة أو المسحوبة بتنتظر موافقة
+    // المستخدم قبل ما تتبعت - زرار بدء لكل ملف، أو "الموافقة على الكل"،
+    // وبحد أقصى 10 إرسالات متزامنة. خيار البدء التلقائي يرجّع السلوك
+    // الفوري القديم لمن يفضّله (لجلسة الصفحة الحالية).
+    private async Task EnqueueUploadsAsync(IReadOnlyList<StorageFile> files)
     {
         if (files.Count == 0) return;
-        if (!operationStarted && !TryBeginOperation(WinUIStrings.Translate("جاري تجهيز الملفات…", "Preparing files…"))) return;
+        foreach (var file in files)
+        {
+            long size = 0;
+            try { size = (long)(await file.GetBasicPropertiesAsync()).Size; } catch { }
+            var item = new PendingPhoneUpload { File = file, Destination = _path.Text, SizeBytes = size };
+            _pendingUploads.Add(item);
+            if (_autoStartUploads.IsChecked == true) _ = StartPendingUploadAsync(item);
+        }
+        RenderPendingUploads();
+        _status.Text = WinUIStrings.Translate(
+            $"أُضيف {files.Count} ملف لقائمة إرسال الهاتف - بانتظار الموافقة.",
+            $"Added {files.Count} file(s) to the phone send queue - waiting for approval.");
+    }
+
+    private void RenderPendingUploads()
+    {
+        _pendingUploadsCard.Visibility = _pendingUploads.Count == 0 ? Visibility.Collapsed : Visibility.Visible;
+        _pendingUploadsTitle.Text = WinUIStrings.Translate(
+            $"قائمة إرسال الهاتف ({_pendingUploads.Count})",
+            $"Phone send queue ({_pendingUploads.Count})");
+        _approveAllUploads.IsEnabled = _pendingUploads.Any(item => item.State == PendingUploadState.Waiting);
+        _pendingUploadRows.Children.Clear();
+        foreach (var item in _pendingUploads.ToList())
+            _pendingUploadRows.Children.Add(CreatePendingUploadRow(item));
+    }
+
+    private UIElement CreatePendingUploadRow(PendingPhoneUpload item)
+    {
+        var row = new Grid { ColumnSpacing = 10 };
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        var stateLabel = item.State == PendingUploadState.Waiting
+            ? WinUIStrings.Translate("في انتظار الموافقة", "Waiting for approval")
+            : WinUIStrings.Translate("جارٍ الإرسال…", "Sending…");
+        var info = new StackPanel { Spacing = 2 };
+        info.Children.Add(new TextBlock { Text = item.File.Name, TextTrimming = TextTrimming.CharacterEllipsis });
+        info.Children.Add(new TextBlock
+        {
+            Text = $"{FormatSize(item.SizeBytes)} · {stateLabel}",
+            Foreground = WinUIHelpers.Brush("TextFillColorSecondaryBrush"),
+        });
+        row.Children.Add(info);
+        if (item.State == PendingUploadState.Waiting)
+        {
+            var start = new Button { Content = WinUIStrings.Translate("بدء الإرسال", "Start sending") };
+            start.Click += async (_, _) => await StartPendingUploadAsync(item);
+            Grid.SetColumn(start, 1);
+            row.Children.Add(start);
+            var remove = new Button { Content = WinUIStrings.Translate("إزالة", "Remove") };
+            remove.Click += (_, _) => { _pendingUploads.Remove(item); RenderPendingUploads(); };
+            Grid.SetColumn(remove, 2);
+            row.Children.Add(remove);
+        }
+        return row;
+    }
+
+    private void ApproveAllPendingUploads()
+    {
+        foreach (var item in _pendingUploads.Where(item => item.State == PendingUploadState.Waiting).ToList())
+            _ = StartPendingUploadAsync(item);
+    }
+
+    private async Task StartPendingUploadAsync(PendingPhoneUpload item)
+    {
+        if (item.State != PendingUploadState.Waiting) return;
+        item.State = PendingUploadState.Sending;
+        RenderPendingUploads();
+        await _uploadSlots.WaitAsync();
         try
         {
-            for (var index = 0; index < files.Count; index++)
-            {
-                var file = files[index];
-                _status.Text = WinUIStrings.Translate(
-                    $"جاري إرسال {file.Name} ({index + 1}/{files.Count}) للهاتف…",
-                    $"Sending {file.Name} ({index + 1}/{files.Count}) to phone…");
-                var result = await _bridge.CallAsync("phone_files_upload", new { local_path = file.Path, destination = _path.Text }, requestTimeoutOverride: FileUploadTimeout) as JsonObject;
-                if (result?["success"]?.GetValue<bool>() != true)
-                    throw new InvalidOperationException(result?["error"]?.GetValue<string>() ?? $"فشل إرسال {file.Name}.");
-            }
-            _status.Text = WinUIStrings.Translate(
-                $"تم إرسال {files.Count} ملف للهاتف.",
-                $"Sent {files.Count} file(s) to the phone.");
-            await LoadAsync(_path.Text, operationReload: true);
+            _status.Text = WinUIStrings.Translate($"جاري إرسال {item.File.Name} للهاتف…", $"Sending {item.File.Name} to phone…");
+            var result = await _bridge.CallAsync("phone_files_upload", new { local_path = item.File.Path, destination = item.Destination }, requestTimeoutOverride: FileUploadTimeout) as JsonObject;
+            if (result?["success"]?.GetValue<bool>() != true)
+                throw new InvalidOperationException(result?["error"]?.GetValue<string>() ?? $"فشل إرسال {item.File.Name}.");
+            _status.Text = WinUIStrings.Translate($"تم إرسال {item.File.Name} للهاتف.", $"Sent {item.File.Name} to the phone.");
+            try { await LoadAsync(_path.Text, operationReload: true); } catch { }
         }
-        catch (Exception ex) { _status.Text = WinUIStrings.Translate("تعذر إرسال الملفات: ", "Could not send files: ") + WinUIStrings.SafeMessage(ex.Message, "راجع سجل التشخيص لمزيد من التفاصيل.", "See diagnostics for details."); }
-        finally { _operationBusy = false; }
+        catch (Exception ex) { _status.Text = WinUIStrings.Translate("تعذر إرسال الملف: ", "Could not send the file: ") + WinUIStrings.SafeMessage(ex.Message, "راجع سجل التشخيص لمزيد من التفاصيل.", "See diagnostics for details."); }
+        finally
+        {
+            _uploadSlots.Release();
+            _pendingUploads.Remove(item);
+            RenderPendingUploads();
+            await RefreshActiveTransfersAsync();
+        }
     }
 
     private async Task PasteAsync()

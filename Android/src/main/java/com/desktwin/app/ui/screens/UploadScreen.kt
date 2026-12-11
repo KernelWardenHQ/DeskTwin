@@ -1,5 +1,10 @@
 package com.desktwin.app.ui.screens
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.slideInVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.rememberScrollState
@@ -22,8 +27,11 @@ import com.desktwin.app.ui.theme.*
  * السيناريو الكامل اللي بتحقق هنا (زي ما اتفقنا):
  *   1. المستخدم يختار ملف من تخزين التليفون
  *   2. يختار: يتنسخ ويفضل في التليفون / يتنسخ ويتمسح من التليفون (تحويل لـ metadata) / معلومات بس
- *   3. لو الكمبيوتر متصل دلوقتي -> يترفع فورًا
- *   4. لو مش متصل -> يتسجل في قائمة انتظار، ويترفع تلقائيًا أول ما يتصل (بند: "من غير ما استاهلك نت من الباقة")
+ *   3. الملف بيدخل قائمة الانتظار بحالة "في انتظار الموافقة" ومبيترفعش
+ *      لوحده - المستخدم يدوس "بدء الإرسال" لكل ملف أو "الموافقة على الكل"
+ *   4. اللي يفعّل إعداد "بدء الإرسال تلقائيًا عند الاتصال" بترجع له
+ *      الطريقة القديمة: الرفع يبدأ أول ما الكمبيوتر يتصل
+ *   5. الرفع المتزامن بسقف 10 ملفات في نفس الوقت، والباقي يستنى دوره
  */
 
 enum class UploadMode {
@@ -45,6 +53,7 @@ data class PendingUpload(
 
 enum class UploadStatus {
     WAITING_FOR_CONNECTION,  // مستني الكمبيوتر يبقى متاح على الشبكة
+    WAITING_TO_START,        // في القائمة ومستني موافقة المستخدم لبدء الإرسال
     UPLOADING,
     WAITING_APPROVAL,        // الاسم متكرر واختار المستخدم استبدال - مستني موافقة الكمبيوتر
     DONE,
@@ -59,7 +68,11 @@ fun UploadScreen(
     onPickFileClick: (UploadMode) -> Unit,
     onChangeTargetFolderClick: () -> Unit,
     onBackClick: () -> Unit,
-    onTogglePause: (String) -> Unit
+    onTogglePause: (String) -> Unit,
+    autoStartEnabled: Boolean,
+    onToggleAutoStart: (Boolean) -> Unit,
+    onStartUpload: (String) -> Unit,
+    onApproveAll: () -> Unit
 ) {
     Column(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
 
@@ -87,7 +100,7 @@ fun UploadScreen(
         ) {
 
             // حالة الاتصال - مهمة جدًا هنا عشان توضح للمستخدم هل الرفع هيحصل فورًا ولا لأ
-            ConnectionBanner(isConnected)
+            ConnectionBanner(isConnected, autoStartEnabled)
 
             Spacer(modifier = Modifier.height(16.dp))
 
@@ -156,8 +169,26 @@ fun UploadScreen(
                 }
                 Spacer(modifier = Modifier.height(8.dp))
 
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(tr("بدء الإرسال تلقائيًا عند الاتصال", "Start sending automatically when connected"), style = MaterialTheme.typography.bodyMedium)
+                        Text(tr("مقفول افتراضيًا - الملفات تستنى موافقتك", "Off by default — files wait for your approval"), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    Switch(checked = autoStartEnabled, onCheckedChange = onToggleAutoStart)
+                }
+
+                if (pendingUploads.any { it.status == UploadStatus.WAITING_TO_START }) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Button(onClick = onApproveAll, modifier = Modifier.fillMaxWidth()) {
+                        Icon(Icons.Default.PlayArrow, contentDescription = null)
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(tr("الموافقة على الكل وبدء الإرسال", "Approve all and start sending"))
+                    }
+                    Spacer(modifier = Modifier.height(8.dp))
+                }
+
                 pendingUploads.forEach { upload ->
-                    PendingUploadRow(upload, onTogglePause)
+                    AnimatedQueueRow(upload, onTogglePause, onStartUpload)
                     Spacer(modifier = Modifier.height(6.dp))
                 }
             }
@@ -167,11 +198,19 @@ fun UploadScreen(
 }
 
 @Composable
-private fun ConnectionBanner(isConnected: Boolean) {
+private fun ConnectionBanner(isConnected: Boolean, autoStartEnabled: Boolean) {
     val (bgColor, icon, message) = if (isConnected) {
-        Triple(SuccessGreen.copy(alpha = 0.1f), Icons.Default.CheckCircle, tr("الكمبيوتر متصل - الملف هيترفع فورًا", "Computer connected — the file will upload now."))
+        if (autoStartEnabled) {
+            Triple(SuccessGreen.copy(alpha = 0.1f), Icons.Default.CheckCircle, tr("الكمبيوتر متصل - الملف هيترفع فورًا", "Computer connected — the file will upload now."))
+        } else {
+            Triple(SuccessGreen.copy(alpha = 0.1f), Icons.Default.CheckCircle, tr("الكمبيوتر متصل - الملفات هتستنى موافقتك لبدء الإرسال", "Computer connected — files will wait for your approval to start sending."))
+        }
     } else {
-        Triple(WarningOrange.copy(alpha = 0.1f), Icons.Default.Schedule, tr("الكمبيوتر مش متصل دلوقتي - الملف هيترفع تلقائيًا أول ما تتصل بنفس شبكته", "Computer is offline — the file will upload automatically when it reconnects to the same network."))
+        if (autoStartEnabled) {
+            Triple(WarningOrange.copy(alpha = 0.1f), Icons.Default.Schedule, tr("الكمبيوتر مش متصل دلوقتي - الملف هيترفع تلقائيًا أول ما تتصل بنفس شبكته", "Computer is offline — the file will upload automatically when it reconnects to the same network."))
+        } else {
+            Triple(WarningOrange.copy(alpha = 0.1f), Icons.Default.Schedule, tr("الكمبيوتر مش متصل دلوقتي - الملفات هتستنى الاتصال وموافقتك لبدء الإرسال", "Computer is offline — files will wait for the connection and your approval to start sending."))
+        }
     }
 
     Surface(shape = RoundedCornerShape(10.dp), color = bgColor, modifier = Modifier.fillMaxWidth()) {
@@ -203,8 +242,28 @@ private fun UploadOptionCard(
 }
 
 @Composable
-private fun PendingUploadRow(upload: PendingUpload, onTogglePause: (String) -> Unit) {
-    val displayedProgress = upload.progressFraction.coerceIn(0f, 1f)
+private fun AnimatedQueueRow(upload: PendingUpload, onTogglePause: (String) -> Unit, onStartUpload: (String) -> Unit) {
+    // دخول ناعم لكل صف جديد في مركز النقل. الخروج بيحصل مع تحديث
+    // القائمة نفسها، فالحركة هنا للدخول بس عشان منغيّرش بنية القائمة.
+    var visible by remember(upload.fileName) { mutableStateOf(false) }
+    LaunchedEffect(upload.fileName) { visible = true }
+    AnimatedVisibility(
+        visible = visible,
+        enter = fadeIn(tween(240)) + slideInVertically(tween(240)) { it / 6 }
+    ) {
+        PendingUploadRow(upload, onTogglePause, onStartUpload)
+    }
+}
+
+@Composable
+private fun PendingUploadRow(upload: PendingUpload, onTogglePause: (String) -> Unit, onStartUpload: (String) -> Unit) {
+    // تنعيم شريط التقدم: النسبة بتتحرك بسلاسة بين تحديثات الشبكة
+    // بدل ما تقفز مع كل callback
+    val displayedProgress by animateFloatAsState(
+        targetValue = upload.progressFraction.coerceIn(0f, 1f),
+        animationSpec = tween(300),
+        label = "uploadProgress"
+    )
 
     DeskTwinCard(modifier = Modifier.fillMaxWidth()) {
         Column {
@@ -215,6 +274,7 @@ private fun PendingUploadRow(upload: PendingUpload, onTogglePause: (String) -> U
                 }
                 when (upload.status) {
                     UploadStatus.WAITING_FOR_CONNECTION -> Icon(Icons.Default.Schedule, contentDescription = null, tint = WarningOrange)
+                    UploadStatus.WAITING_TO_START -> Icon(Icons.Default.PlayCircle, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
                     UploadStatus.UPLOADING -> Text(
                         "${(displayedProgress * 100).toInt()}%",
                         style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary
@@ -222,6 +282,9 @@ private fun PendingUploadRow(upload: PendingUpload, onTogglePause: (String) -> U
                     UploadStatus.WAITING_APPROVAL -> Icon(Icons.Default.HourglassEmpty, contentDescription = null, tint = WarningOrange)
                     UploadStatus.DONE -> Icon(Icons.Default.CheckCircle, contentDescription = null, tint = SuccessGreen)
                     UploadStatus.FAILED -> Icon(Icons.Default.Error, contentDescription = null, tint = ErrorRed)
+                }
+                if (upload.status == UploadStatus.WAITING_TO_START) {
+                    TextButton(onClick = { onStartUpload(upload.fileName) }) { Text(tr("بدء الإرسال", "Start sending")) }
                 }
                 if (upload.status == UploadStatus.UPLOADING || upload.paused) {
                     TextButton(onClick = { onTogglePause(upload.fileName) }) { Text(if (upload.paused) tr("استكمال", "Resume") else tr("إيقاف", "Pause")) }
@@ -246,6 +309,7 @@ private fun PendingUploadRow(upload: PendingUpload, onTogglePause: (String) -> U
 @Composable
 private fun statusLabel(status: UploadStatus): String = when (status) {
     UploadStatus.WAITING_FOR_CONNECTION -> tr("مستني اتصال بالكمبيوتر", "Waiting for computer")
+    UploadStatus.WAITING_TO_START -> tr("في انتظار موافقتك لبدء الإرسال", "Waiting for your approval to start sending")
     UploadStatus.UPLOADING -> tr("بيترفع دلوقتي...", "Uploading…")
     UploadStatus.WAITING_APPROVAL -> tr("مستني موافقتك على الاستبدال في الكمبيوتر", "Waiting for replacement approval on computer")
     UploadStatus.DONE -> tr("اترفع بنجاح", "Uploaded successfully")
