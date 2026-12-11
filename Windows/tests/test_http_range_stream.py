@@ -5,7 +5,11 @@ from unittest.mock import mock_open, patch
 
 from fastapi import HTTPException
 
-from Python.service.transfer.http_range import file_range_response, parse_byte_range
+from Python.service.transfer.http_range import (
+    TransferFileResponse,
+    file_range_response,
+    parse_byte_range,
+)
 
 
 class HttpRangeStreamingTests(unittest.TestCase):
@@ -34,6 +38,31 @@ class HttpRangeStreamingTests(unittest.TestCase):
             self.assertEqual(response.headers["content-length"], "4")
             self.assertEqual(response.headers["content-type"], "video/mp4")
             self.assertEqual(body, b"4567")
+
+    def test_range_response_honors_custom_chunk_size(self):
+        # Real temp file: the mocked-open pattern used above races with
+        # Starlette's threadpool iteration when several chunks are yielded.
+        import os
+        import tempfile
+
+        with tempfile.NamedTemporaryFile(delete=False, suffix=".mp4") as handle:
+            handle.write(b"0123456789")
+            path = handle.name
+        try:
+            response = file_range_response(path, "movie.mp4", "bytes=0-9", chunk_size=4)
+            chunks = asyncio.run(self._read_chunks(response))
+        finally:
+            os.unlink(path)
+
+        self.assertEqual([len(chunk) for chunk in chunks], [4, 4, 2])
+        self.assertEqual(b"".join(chunks), b"0123456789")
+
+    def test_download_response_uses_4_mib_chunks(self):
+        self.assertEqual(TransferFileResponse.chunk_size, 4 * 1024 * 1024)
+
+    @staticmethod
+    async def _read_chunks(response):
+        return [chunk async for chunk in response.body_iterator]
 
     @staticmethod
     async def _read_body(response):

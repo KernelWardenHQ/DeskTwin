@@ -28,7 +28,7 @@ from typing import Optional
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 
 from fastapi import FastAPI, HTTPException, Query, Header, Depends, UploadFile, WebSocket, WebSocketDisconnect, Request
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, Response, StreamingResponse
 from pydantic import BaseModel
 
 from database.db import DeskTwinDB
@@ -41,7 +41,7 @@ from sync.ws_manager import manager as ws_manager
 from transfer import resumable as transfer_resumable
 from security.tls import ensure_certificate
 from security.monitor import monitor as security_monitor
-from transfer.http_range import TransferFileResponse, file_range_response
+from transfer.http_range import TransferFileResponse, file_range_response, parse_byte_range
 
 app = FastAPI(title="DeskTwin Local API", version="0.1")
 
@@ -62,6 +62,9 @@ config = DeskTwinConfig.load()
 # يتجدد عند تغير وقت تعديل المجلد أو بعد مدة قصيرة حتى لا نعيد scandir
 # مكلفًا مع كل ضغطة في واجهة الهاتف.
 _browse_cache: dict[str, tuple[float, float, object]] = {}
+# /browse runs in the threadpool, so concurrent requests used to read,
+# write, prune and clear this dict without any synchronization.
+_browse_cache_lock = threading.Lock()
 _BROWSE_CACHE_TTL = 2.0
 _event_loop = None
 _stream_started_at: dict[tuple[str, str], float] = {}
@@ -71,7 +74,14 @@ def send_manual_text_to_devices(text: str) -> bool:
         return False
     message_id = uuid.uuid4().hex
     future = asyncio.run_coroutine_threadsafe(
-        ws_manager.broadcast_json({"type": "manual_text", "id": message_id, "text": text}), _event_loop
+        # Chat text goes only to connections whose device token is still
+        # trusted at send time — a device untrusted while connected must
+        # stop receiving immediately, not at its next reconnect.
+        ws_manager.broadcast_json(
+            {"type": "manual_text", "id": message_id, "text": text},
+            token_validator=pairing.validate_token,
+        ),
+        _event_loop,
     )
     try:
         recipients = future.result(timeout=3)
@@ -627,10 +637,39 @@ def get_capabilities(_: str = Depends(require_trusted_device)):
             "/files/operate-batch", "/device/action", "/security/status",
             "/activity", "/files/{file_id}/versions", "/files/{file_id}/versions/savepoint",
             "/conflicts", "/conflicts/{conflict_id}/resolve",
+            "/diagnostics/speedtest",
             "/uploads/prepare", "/uploads/resumable/negotiate", "/sync/tree-diff",
             "/sync/batch/submit", "/approvals/request", "/targets/request",
         ],
     )
+
+@app.get("/diagnostics/speedtest")
+def speedtest(
+    mb: int = Query(100, ge=1, le=1024),
+    _: str = Depends(require_trusted_device),
+):
+    """
+    بيبعت بايتات مولّدة في الذاكرة (من غير قراءة ديسك) عبر نفس مسار
+    TLS + uvicorn اللي بيعدي عليه أي تحميل حقيقي، عشان التطبيق أو المستخدم
+    يقيس سقف سرعة الشبكة + الاستاك فعليًا ويفصل خنقة الشبكة عن خنقة
+    القرص أو الملف نفسه. محتاج جهاز موثوق زي أي endpoint تاني.
+    """
+    total = mb * 1024 * 1024
+    block = bytes(1024 * 1024)
+
+    def generate():
+        remaining = total
+        while remaining > 0:
+            piece = block if remaining >= len(block) else block[:remaining]
+            remaining -= len(piece)
+            yield piece
+
+    return StreamingResponse(
+        generate(),
+        media_type="application/octet-stream",
+        headers={"Content-Length": str(total), "Cache-Control": "no-store"},
+    )
+
 
 @app.get("/integration/health", response_model=IntegrationHealthResponse)
 def integration_health(token: str = Depends(require_trusted_device)):
@@ -718,7 +757,8 @@ def browse_path(
 
     try:
         directory_mtime = os.stat(path).st_mtime
-        cached = _browse_cache.get(os.path.normcase(os.path.abspath(path)))
+        with _browse_cache_lock:
+            cached = _browse_cache.get(os.path.normcase(os.path.abspath(path)))
         if cached and time.monotonic() - cached[0] < _BROWSE_CACHE_TTL and cached[1] == directory_mtime:
             return cached[2]
     except OSError:
@@ -766,11 +806,12 @@ def browse_path(
         parent = None
 
     result = BrowseResponse(current_path=path, parent_path=parent, entries=entries)
-    _browse_cache[os.path.normcase(os.path.abspath(path))] = (time.monotonic(), directory_mtime, result)
-    # منع نمو الذاكرة بلا حدود لو المستخدم تصفح عددًا ضخمًا من المسارات.
-    if len(_browse_cache) > 256:
-        oldest = min(_browse_cache, key=lambda key: _browse_cache[key][0])
-        _browse_cache.pop(oldest, None)
+    with _browse_cache_lock:
+        _browse_cache[os.path.normcase(os.path.abspath(path))] = (time.monotonic(), directory_mtime, result)
+        # منع نمو الذاكرة بلا حدود لو المستخدم تصفح عددًا ضخمًا من المسارات.
+        if len(_browse_cache) > 256:
+            oldest = min(_browse_cache, key=lambda key: _browse_cache[key][0])
+            _browse_cache.pop(oldest, None)
     return result
 
 
@@ -809,6 +850,7 @@ def list_files(
 def get_file_content_by_path(
     path: str = Query(..., description="المسار الكامل للملف على الكمبيوتر"),
     token: str = Depends(require_trusted_device),
+    request: Request = None,
 ):
     """
     بديل لـ /files/{file_id}/content لحالة واحدة تحديدًا: ملف ظهر لتوّه في
@@ -858,6 +900,20 @@ def get_file_content_by_path(
             "detected_by": "on_demand_content_request",
         })
         existing = db.get_file_by_path(path)
+
+    range_header = request.headers.get("range") if request is not None else None
+    if range_header:
+        # نفس دعم Range بتاع مسار التحميل الرئيسي: أول جزء بس هو اللي يعلن
+        # ويتسجل، وباقي أجزاء التحميل المتوازي تعدي من غير إشعارات مكررة.
+        try:
+            first_segment = parse_byte_range(range_header, os.path.getsize(path))[0] == 0
+        except HTTPException:
+            first_segment = False
+        if first_segment:
+            from notifications.notifications import notify_transfer_started
+            notify_transfer_started(path, "to_phone")
+            db.log_activity(token, "downloaded_file", detail=path)
+        return file_range_response(path, os.path.basename(path), range_header, chunk_size=4 * 1024 * 1024)
 
     from notifications.notifications import notify_transfer_started
     notify_transfer_started(path, "to_phone")
@@ -1140,7 +1196,8 @@ def device_action(request: DeviceActionRequest, token: str = Depends(require_tru
         elif action == "refresh":
             # The phone reloads its current home/folder after this acknowledgement.
             # Drop server-side snapshots first so that fetch cannot return stale entries.
-            _browse_cache.clear()
+            with _browse_cache_lock:
+                _browse_cache.clear()
         elif action == "this_pc":
             os.startfile("shell:MyComputerFolder")
         elif action == "recycle_bin":
@@ -1228,6 +1285,8 @@ def device_action(request: DeviceActionRequest, token: str = Depends(require_tru
 @app.post("/trash/restore")
 def restore_trash_item(request: RestoreRequest, token: str = Depends(require_trusted_device)):
     """Undo للحذف: استعادة عنصر من Windows Recycle Bin لمساره الأصلي."""
+    if not config.is_path_allowed(request.original_path):
+        raise HTTPException(status_code=403, detail="المسار ده خارج النطاق المسموح للموبايل")
     from storage.trash import restore_from_recycle_bin
     if restore_from_recycle_bin(request.original_path):
         db.log_activity(token, "restored_from_recycle_bin", detail=request.original_path)
@@ -1237,6 +1296,8 @@ def restore_trash_item(request: RestoreRequest, token: str = Depends(require_tru
 
 @app.post("/trash/delete-permanently")
 def permanently_delete_trash_item(request: RestoreRequest, token: str = Depends(require_trusted_device)):
+    if not config.is_path_allowed(request.original_path):
+        raise HTTPException(status_code=403, detail="المسار ده خارج النطاق المسموح للموبايل")
     from storage.trash import permanently_delete_from_recycle_bin
     if permanently_delete_from_recycle_bin(request.original_path):
         db.log_activity(token, "permanently_deleted_file", detail=request.original_path)
@@ -1327,6 +1388,7 @@ def get_file_content(
             raise HTTPException(status_code=410, detail="الملف اتمسح من على الكمبيوتر")
         file_name = row["name"]
 
+    range_header = request.headers.get("range")
     if stream:
         # Media3 يطلب ranges متتابعة؛ نسجل بداية الجلسة فقط لا كل جزء.
         key = (token, os.path.normcase(os.path.abspath(file_path)))
@@ -1337,14 +1399,30 @@ def get_file_content(
             notify_operation("بدء بث فيديو للهاتف", os.path.basename(file_path))
             db.log_activity(token, "streamed_video", detail=file_path)
     else:
-        from notifications.notifications import notify_transfer_started
-        notify_transfer_started(file_path, "to_phone")
-        db.log_activity(token, "downloaded_file", detail=file_path)
+        # عملاء التحميل المتوازي/القابل للاستئناف بيجيبوا الملف الواحد بعدة
+        # طلبات Range؛ نعلن ونسجل أول جزء بس عشان التحميل الواحد يفضل
+        # إشعارًا واحدًا وسجل نشاط واحدًا مهما اتقسم.
+        first_segment = True
+        if range_header:
+            try:
+                first_segment = parse_byte_range(range_header, os.path.getsize(file_path))[0] == 0
+            except HTTPException:
+                first_segment = False
+        if first_segment:
+            from notifications.notifications import notify_transfer_started
+            notify_transfer_started(file_path, "to_phone")
+            db.log_activity(token, "downloaded_file", detail=file_path)
     if stream:
         # The pinned Starlette version used by this app predates FileResponse's
         # Range support. Serve ranges explicitly so Media3 can seek to MP4's
         # index (often stored at the end) without downloading the whole video.
-        return file_range_response(file_path, file_name, request.headers.get("range"))
+        return file_range_response(file_path, file_name, range_header)
+    if range_header:
+        # Honor Range on the plain download path too, so download clients can
+        # fetch one file through several parallel connections (or resume an
+        # interrupted download) instead of a single stream. Each connection
+        # still passes the same token, scope and TLS checks as a full download.
+        return file_range_response(file_path, file_name, range_header, chunk_size=4 * 1024 * 1024)
     return TransferFileResponse(file_path, filename=file_name)
 
 
@@ -1666,8 +1744,16 @@ def negotiate_resumable_upload(request: NegotiateResumableRequest, token: str = 
     matched = transfer_resumable.verify_partial_matches_fingerprint(destination, request.source_fingerprint)
 
     if not matched:
-        # مش نفس الملف - بلاش نخاطر نكمل على أساس غلط. نمسح الموجود
-        # ونبدأ تسجيل نقل جديد من الصفر.
+        # مش نفس الملف - بلاش نخاطر نكمل على أساس غلط. لكن المسح مسموح
+        # بس لو الموجود ده جزء من رفع سابق مسجل عندنا فعلًا؛ لو مفيش سجل
+        # نقل للمسار ده، فالملف الموجود ملف مستخدم حقيقي (مش بقايا رفع)،
+        # ومسحه من غير تأكيد هيبقى فقدان بيانات صامت. في الحالة دي نرفض
+        # ونسيب القرار للمستخدم (يمسح أو ينقل الملف بنفسه وبعدين يعيد).
+        if db.get_resumable_transfer(destination) is None:
+            raise HTTPException(
+                status_code=409,
+                detail="في ملف موجود بنفس الاسم والمحتوى مختلف، وهو مش جزء من رفع سابق - اتأكد بنفسك قبل الاستبدال",
+            )
         try:
             os.remove(destination)
         except OSError as e:
@@ -2004,6 +2090,31 @@ def _execute_command_batch(batch_id: int) -> dict:
     """
     commands = db.list_batch_commands(batch_id)
     stopped_on_conflict = False
+
+    # Deferred batches execute without a per-operation PC approval (the
+    # approval happened on the phone while offline — see the section
+    # comment above). Destructive commands (delete/move) must at least
+    # not run silently: a prominent PC notification and an activity-log
+    # entry go out BEFORE anything on disk changes.
+    destructive_count = sum(
+        1 for c in commands
+        if c["status"] == "pending" and c["command_type"] in ("delete", "move")
+    )
+    if destructive_count:
+        try:
+            from notifications.notifications import notify_operation
+            notify_operation(
+                "تنفيذ أوامر مؤجلة من الهاتف",
+                f"دفعة #{batch_id}: {destructive_count} أمر حذف/نقل هيتنفذ دلوقتي",
+            )
+        except Exception:
+            pass
+        batch_row = db.get_batch(batch_id)
+        if batch_row:
+            db.log_activity(
+                batch_row["device_token"], "offline_batch_executing",
+                detail=f"batch #{batch_id}: {destructive_count} destructive commands",
+            )
 
     for command in commands:
         if command["status"] != "pending":

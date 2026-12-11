@@ -41,17 +41,33 @@ if ([IO.Directory]::Exists($p)) {
     return stored
 
 
+def _recycle_item_script(verb: str) -> str:
+    # System.Recycle.DeletedFrom returns the PARENT FOLDER the item was
+    # deleted from, not the full original path — comparing it to the full
+    # path never matches, which is why restore/permanent-delete always
+    # failed with "not found". Match parent folder + item name instead,
+    # tolerate a trailing separator difference on the folder, and pick a
+    # single item (an array result breaks InvokeVerb).
+    return """
+$target=$env:DT_ORIGINAL
+$parent=Split-Path -Parent $target
+$leaf=Split-Path -Leaf $target
+$parentNorm=$parent.TrimEnd('\\')
+$bin=(New-Object -ComObject Shell.Application).Namespace(10)
+$item=$bin.Items() | Where-Object {
+  $from=$_.ExtendedProperty('System.Recycle.DeletedFrom')
+  $null -ne $from -and $from.TrimEnd('\\') -eq $parentNorm -and $_.Name -eq $leaf
+} | Select-Object -First 1
+if ($null -eq $item) { exit 2 }
+$item.InvokeVerb('__VERB__')
+""".replace("__VERB__", verb)
+
+
 def restore_from_recycle_bin(original_path: str) -> bool:
     """يحاول استعادة عنصر Windows المطابق لمساره الأصلي."""
     env = os.environ.copy()
     env["DT_ORIGINAL"] = os.path.abspath(original_path)
-    script = """
-$target=$env:DT_ORIGINAL
-$bin=(New-Object -ComObject Shell.Application).Namespace(10)
-$item=$bin.Items() | Where-Object { $_.ExtendedProperty('System.Recycle.DeletedFrom') -eq $target }
-if ($null -eq $item) { exit 2 }
-$item.InvokeVerb('Restore')
-"""
+    script = _recycle_item_script("Restore")
     result = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
                             env=env, capture_output=True,
                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
@@ -62,13 +78,7 @@ def permanently_delete_from_recycle_bin(original_path: str) -> bool:
     """حذف نهائي بعد تأكيد صريح من شاشة سلة المحذوفات في الهاتف."""
     env = os.environ.copy()
     env["DT_ORIGINAL"] = os.path.abspath(original_path)
-    script = """
-$target=$env:DT_ORIGINAL
-$bin=(New-Object -ComObject Shell.Application).Namespace(10)
-$item=$bin.Items() | Where-Object { $_.ExtendedProperty('System.Recycle.DeletedFrom') -eq $target }
-if ($null -eq $item) { exit 2 }
-$item.InvokeVerb('delete')
-"""
+    script = _recycle_item_script("delete")
     result = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script], env=env,
                             capture_output=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     if result.returncode != 0:

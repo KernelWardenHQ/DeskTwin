@@ -89,7 +89,7 @@ object UploadManager {
                 if (!prepareResponse.isSuccessful || prepareBody == null) {
                     return UploadOutcome.Failed("فشل التحضير للرفع: " + prepareResponse.code())
                 }
-                if (prepareBody.status == "pending_approval" && prepareBody.approval_id != null) {
+                if (prepareBody.collision && prepareBody.approval_id != null) {
                     return UploadOutcome.PendingApproval(prepareBody.approval_id, prepareBody.destination)
                 }
             }
@@ -175,21 +175,29 @@ object UploadManager {
 
             onProgress(resumeOffset, totalSize)  // نبلّغ الجزء اللي أصلاً موجود كتقدّم مبدئي فورًا
 
-            val remainingBytes = totalSize - resumeOffset
+            // بنبعت الباقي على أجزاء محدودة الحجم، طلب لكل جزء. الخادم
+            // بيضيف كل جزء بيوصله كامل لملف الوجهة وبيحدّث التقدم، فلو
+            // الاتصال انقطع في نص جزء بنخسر الجزء الجاري بس (16MB كحد
+            // أقصى) مش الذيل كله - وnegotiate في المحاولة الجاية بيكتشف
+            // الحجم الفعلي على القرص وبيكمل من عنده. (قبل كده كان الذيل
+            // كله بيتبعت في طلب واحد، وأي انقطاع كان بيضيّع الذيل كله
+            // لأن الخادم مبيضيفش حاجة غير لما جسم الطلب يوصل كامل.)
             val mediaType = "application/octet-stream".toMediaTypeOrNull()
-            val requestBody = ResumableTailRequestBody(file, resumeOffset, remainingBytes, mediaType) { sentInThisCall ->
-                onProgress(resumeOffset + sentInThisCall, totalSize)
-            }
-            val part = MultipartBody.Part.createFormData("file", file.name, requestBody)
+            val chunkSize = 16L * 1024 * 1024
+            var currentOffset = resumeOffset
+            while (currentOffset < totalSize) {
+                val chunkStart = currentOffset
+                val chunkLength = minOf(chunkSize, totalSize - chunkStart)
+                val requestBody = ResumableTailRequestBody(file, chunkStart, chunkLength, mediaType) { sentInThisCall ->
+                    onProgress(chunkStart + sentInThisCall, totalSize)
+                }
+                val part = MultipartBody.Part.createFormData("file", file.name, requestBody)
 
-            val chunkResponse = api.uploadResumableChunk(token, destination, resumeOffset, part)
-            if (!chunkResponse.isSuccessful) {
-                // فشل الرفع (زي انقطاع الشبكة) - الجزء اللي كان اتبعت قبل
-                // الانقطاع فعليًا موجود على القرص عند الكمبيوتر (اتكتب أول
-                // بأول)، فمفيش داعي نمسح حاجة أو نرجع نبدأ من الصفر. المستخدم
-                // أو التطبيق يقدر ينادي نفس الدالة دي تاني بعدين، وnegotiate
-                // هيكتشف الجزء الموجود ويكمل منه تلقائيًا.
-                return UploadOutcome.Failed("انقطع الرفع - هيكمل تلقائيًا من نفس النقطة المرة الجاية")
+                val chunkResponse = api.uploadResumableChunk(token, destination, chunkStart, part)
+                if (!chunkResponse.isSuccessful) {
+                    return UploadOutcome.Failed("انقطع الرفع - هيكمل تلقائيًا من نفس النقطة المرة الجاية")
+                }
+                currentOffset += chunkLength
             }
 
             val completeResponse = api.completeResumableUpload(token, destination)
@@ -201,7 +209,8 @@ object UploadManager {
             }
         } catch (e: Exception) {
             // استثناء شبكة عادي (قطع اتصال أثناء الرفع) - نفس المنطق فوق:
-            // الجزء اللي اترفع قبل الانقطاع محفوظ على الكمبيوتر بالفعل.
+            // الأجزاء اللي اكتملت قبل الانقطاع محفوظة على الكمبيوتر،
+            // والمحاولة الجاية هتكمل من بعد آخر جزء مكتمل.
             UploadOutcome.Failed(e.message ?: "انقطع الاتصال أثناء الرفع - هيكمل تلقائيًا لاحقًا")
         }
     }

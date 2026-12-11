@@ -137,6 +137,29 @@ interface DeskTwinApi {
         @Tag progressListener: ProgressListener? = null
     ): Response<okhttp3.ResponseBody>
 
+    /**
+     * نفس محتوى الملف لكن بطلب Range واحد - لبنة التحميل المتوازي في
+     * DownloadManager: كل اتصال بيجيب جزءًا مختلفًا من نفس الملف بنفس
+     * التوكن ونفس الشهادة المثبتة، والسيرفر بيرد 206 بالجزء المطلوب بس.
+     * السيرفرات الأقدم من دعم Range بترد 200 بالملف كله، وساعتها
+     * DownloadManager بيرجع للتحميل العادي باتصال واحد.
+     */
+    @Streaming
+    @GET("files/{id}/content")
+    suspend fun getFileContentRange(
+        @Header("X-Device-Token") token: String,
+        @Path("id") fileId: Int,
+        @Header("Range") range: String
+    ): Response<okhttp3.ResponseBody>
+
+    @Streaming
+    @GET("files/content_by_path")
+    suspend fun getFileContentByPathRange(
+        @Header("X-Device-Token") token: String,
+        @Query("path") path: String,
+        @Header("Range") range: String
+    ): Response<okhttp3.ResponseBody>
+
     @GET("files/{id}/thumbnail")
     suspend fun getFileThumbnail(
         @Header("X-Device-Token") token: String,
@@ -481,9 +504,14 @@ data class UploadPreparationRequest(
 )
 
 data class UploadPreparationResponse(
-    val status: String,  // ready | pending_approval
-    val approval_id: Int? = null,
-    val destination: String
+    // Matches the server's PrepareUploadResponse exactly: there is no
+    // "status" field — a name collision is reported via collision=true,
+    // and when the PC must approve the overwrite the server also returns
+    // the pending approval_id (it creates the approval in that case).
+    val collision: Boolean,
+    val destination: String,
+    val existing_file_id: Int? = null,
+    val approval_id: Int? = null
 )
 
 // ---------- Resumable Upload models ----------

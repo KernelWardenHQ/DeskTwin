@@ -229,6 +229,10 @@ def main() -> None:
                 raise ValueError("اختيار اللغة غير صالح")
             if key == "intro_mode" and value not in {"auto", "manual", "off"}:
                 raise ValueError("اختيار المقدمة غير صالح")
+            if key == "animation_level" and value not in {"full", "medium", "low", "power"}:
+                raise ValueError("قوة الأنيميشن غير صالحة")
+            if key == "theme_preset" and value not in {"desktwin", "aurora", "cosmic", "codex", "ember"}:
+                raise ValueError("ثيم الواجهة غير صالح")
             if key in {"auto_start_service", "reduce_motion"} and not isinstance(value, bool):
                 raise ValueError("قيمة الإعداد يجب أن تكون تشغيلًا أو إيقافًا")
             if key in {"window_width", "window_height"} and (type(value) is not int or not 880 <= value <= 5000):

@@ -38,6 +38,7 @@ private fun filePaperPalette(preset: com.desktwin.app.ui.theme.DeskTwinThemePres
     ThemeArtStyle.ORCHARD -> FilePaperPalette(Color(0xFFF5F8F2), Color(0xFFC9D8C7), Color(0xFFE5EDE3))
     ThemeArtStyle.APPLE -> FilePaperPalette(PaperWhite, PaperEdge, Color(0xFFEDEFF3))
     ThemeArtStyle.LINK -> FilePaperPalette(PaperWhite, Color(0xFFBCCBE0), Color(0xFFEAF0F8))
+    ThemeArtStyle.AURORA -> FilePaperPalette(Color(0xFF0E2231), preset.accentDark.copy(alpha = 0.70f), Color(0xFF1B3A4A))
 }
 
 // لون علامة كل نوع ملف

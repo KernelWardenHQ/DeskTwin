@@ -5,6 +5,7 @@ DeskTwin Database Layer
 لإضافة/تحديث/الاستعلام عن الملفات وتسجيل التغييرات.
 """
 
+import hashlib
 import os
 import sqlite3
 import json
@@ -21,10 +22,29 @@ def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def stored_token_form(token):
+    """The form of a device token that may be persisted outside
+    trusted_devices: the same 'sha256$<hex>' digest auth.pairing uses
+    there, never the raw credential. Idempotent — an already-hashed
+    value passes through unchanged. Raw tokens used to be stored in
+    activity_log / offline_command_batches / resumable_transfers, where
+    a database leak (or the incomplete-transfers API response) would
+    hand out a working credential."""
+    if not token or token.startswith("sha256$"):
+        return token
+    return "sha256$" + hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
 class DeskTwinDB:
     def __init__(self, db_path: str = DEFAULT_DB_PATH):
         self.db_path = db_path
         self.activity_log_limit = 300
+        # The database folder is not part of the shipped package, so create
+        # it on first run; otherwise sqlite3 fails with "unable to open
+        # database file" before the service can start.
+        db_dir = os.path.dirname(os.path.abspath(db_path))
+        if db_dir:
+            os.makedirs(db_dir, exist_ok=True)
         self._init_schema()
 
     def _connect(self):
@@ -79,7 +99,7 @@ class DeskTwinDB:
                 "SELECT sql FROM sqlite_master WHERE type='table' AND name='pending_approvals'"
             ).fetchone()
             approval_sql = (approval_row[0] if approval_row else "") or ""
-            if "command_execute" not in approval_sql:
+            if "command_execute" not in approval_sql or "'failed'" not in approval_sql:
                 conn.execute("DROP INDEX IF EXISTS idx_pending_approvals_status")
                 conn.execute("ALTER TABLE pending_approvals RENAME TO pending_approvals_legacy")
                 conn.execute("""
@@ -95,7 +115,7 @@ class DeskTwinDB:
                         file_path TEXT,
                         new_value TEXT,
                         status TEXT NOT NULL DEFAULT 'pending'
-                            CHECK (status IN ('pending', 'approved', 'rejected', 'expired')),
+                            CHECK (status IN ('pending', 'approved', 'rejected', 'expired', 'failed')),
                         requested_at TEXT NOT NULL,
                         resolved_at TEXT
                     )
@@ -113,6 +133,75 @@ class DeskTwinDB:
                     "CREATE INDEX IF NOT EXISTS idx_pending_approvals_status "
                     "ON pending_approvals(status)"
                 )
+            # Older databases restrict change_log.detected_by to
+            # scanner/watcher/approval, which makes content requests for
+            # unindexed files fail with an IntegrityError (the endpoint logs
+            # them as 'on_demand_content_request'). Rebuild with the added
+            # value, preserving all rows — same pattern as above.
+            changelog_row = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='change_log'"
+            ).fetchone()
+            changelog_sql = (changelog_row[0] if changelog_row else "") or ""
+            if "on_demand_content_request" not in changelog_sql:
+                conn.execute("DROP INDEX IF EXISTS idx_changelog_path")
+                conn.execute("DROP INDEX IF EXISTS idx_changelog_time")
+                conn.execute("ALTER TABLE change_log RENAME TO change_log_legacy")
+                conn.execute("""
+                    CREATE TABLE change_log (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        file_path TEXT NOT NULL,
+                        event_type TEXT NOT NULL CHECK (event_type IN ('created','modified','deleted','moved','renamed')),
+                        old_path TEXT,
+                        old_hash TEXT,
+                        new_hash TEXT,
+                        detected_by TEXT NOT NULL CHECK (detected_by IN ('scanner','watcher','approval','on_demand_content_request')),
+                        detected_at TEXT NOT NULL
+                    )
+                """)
+                conn.execute("""
+                    INSERT INTO change_log(id, file_path, event_type, old_path, old_hash, new_hash, detected_by, detected_at)
+                    SELECT id, file_path, event_type, old_path, old_hash, new_hash, detected_by, detected_at
+                    FROM change_log_legacy
+                """)
+                conn.execute("DROP TABLE change_log_legacy")
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_changelog_path ON change_log(file_path)")
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_changelog_time ON change_log(detected_at)")
+
+            # Older databases restrict offline_commands.command_type to
+            # delete/rename/download/upload, so any offline batch containing
+            # a copy or move command (both documented and implemented in the
+            # executor) failed to save at all. Rebuild with the added values.
+            offline_row = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='offline_commands'"
+            ).fetchone()
+            offline_sql = (offline_row[0] if offline_row else "") or ""
+            if "'copy'" not in offline_sql:
+                conn.execute("DROP INDEX IF EXISTS idx_offline_commands_batch")
+                conn.execute("ALTER TABLE offline_commands RENAME TO offline_commands_legacy")
+                conn.execute("""
+                    CREATE TABLE offline_commands (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        batch_id INTEGER NOT NULL REFERENCES offline_command_batches(id),
+                        sequence_index INTEGER NOT NULL,
+                        command_type TEXT NOT NULL CHECK (command_type IN (
+                            'delete', 'rename', 'download', 'upload', 'copy', 'move'
+                        )),
+                        file_path TEXT NOT NULL,
+                        new_value TEXT,
+                        status TEXT NOT NULL DEFAULT 'pending'
+                            CHECK (status IN ('pending', 'executed', 'conflict', 'skipped', 'cancelled')),
+                        conflict_reason TEXT,
+                        executed_at TEXT
+                    )
+                """)
+                conn.execute("""
+                    INSERT INTO offline_commands(id, batch_id, sequence_index, command_type, file_path, new_value, status, conflict_reason, executed_at)
+                    SELECT id, batch_id, sequence_index, command_type, file_path, new_value, status, conflict_reason, executed_at
+                    FROM offline_commands_legacy
+                """)
+                conn.execute("DROP TABLE offline_commands_legacy")
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_offline_commands_batch ON offline_commands(batch_id, sequence_index)")
+
             columns = {row[1] for row in conn.execute("PRAGMA table_info(trusted_devices)").fetchall()}
             if "trust_level" not in columns:
                 conn.execute("ALTER TABLE trusted_devices ADD COLUMN trust_level TEXT NOT NULL DEFAULT 'standard'")
@@ -140,16 +229,32 @@ class DeskTwinDB:
 
     def get_file_by_path(self, path: str):
         with self.cursor() as cur:
-            cur.execute("SELECT * FROM files WHERE path = ?", (path,))
+            # Windows paths are case-insensitive; an exact-text match used to
+            # miss (and then duplicate) the same file under a different case.
+            cur.execute("SELECT * FROM files WHERE path = ? COLLATE NOCASE", (path,))
             return cur.fetchone()
+
+    # Even with a watcher, force a real verification pass at least this
+    # often: watcher events can be missed (overflow, watcher downtime),
+    # and without a bound the index could stay stale indefinitely.
+    SCAN_VERIFY_INTERVAL_SECONDS = 600
 
     def is_scan_clean(self, target_path: str, root_mtime=None) -> bool:
         with self.cursor() as cur:
-            cur.execute("SELECT dirty, root_mtime FROM scan_manifests WHERE target_path = ?", (target_path,))
+            cur.execute("SELECT dirty, root_mtime, last_scan_at FROM scan_manifests WHERE target_path = ?", (target_path,))
             row = cur.fetchone()
         if not row or int(row["dirty"]) != 0:
             return False
-        return root_mtime is None or row["root_mtime"] == root_mtime
+        if root_mtime is not None and row["root_mtime"] != root_mtime:
+            return False
+        try:
+            last_scan = datetime.fromisoformat(row["last_scan_at"])
+            if last_scan.tzinfo is None:
+                last_scan = last_scan.replace(tzinfo=timezone.utc)
+            age = (datetime.now(timezone.utc) - last_scan).total_seconds()
+        except (TypeError, ValueError):
+            return False
+        return age < self.SCAN_VERIFY_INTERVAL_SECONDS
 
     def mark_scan_clean(self, target_path: str, root_mtime=None):
         with self.cursor() as cur:
@@ -230,7 +335,17 @@ class DeskTwinDB:
                 "SELECT path FROM files WHERE path LIKE ? AND sync_state != 'DELETED'",
                 (target_prefix + "%",)
             )
-            known_paths = {row["path"] for row in cur.fetchall()}
+            # The LIKE prefix alone also matches sibling folders that merely
+            # share a name prefix (C:\Projects2 when scanning C:\Projects),
+            # which used to mark their files DELETED. Keep only paths that
+            # are the target itself or strictly below it (separator boundary).
+            base = target_prefix.rstrip("/\\")
+            known_paths = {
+                row["path"] for row in cur.fetchall()
+                if row["path"] == base
+                or row["path"].startswith(base + "\\")
+                or row["path"].startswith(base + "/")
+            }
 
         missing = known_paths - seen_paths
         ts = now_iso()
@@ -254,7 +369,7 @@ class DeskTwinDB:
             cur.execute("""
                 INSERT INTO activity_log (device_token, activity_type, detail, created_at)
                 VALUES (?, ?, ?, ?)
-            """, (device_token, activity_type, detail, now_iso()))
+            """, (stored_token_form(device_token), activity_type, detail, now_iso()))
             cur.execute(
                 "DELETE FROM activity_log WHERE id NOT IN "
                 "(SELECT id FROM activity_log ORDER BY id DESC LIMIT ?)",
@@ -267,8 +382,10 @@ class DeskTwinDB:
         with self.cursor() as cur:
             if device_token:
                 cur.execute(
-                    "SELECT * FROM activity_log WHERE device_token = ? ORDER BY id DESC LIMIT ? OFFSET ?",
-                    (device_token, limit, offset),
+                    # Match the hashed form written now, plus raw rows
+                    # written before hashing was introduced.
+                    "SELECT * FROM activity_log WHERE device_token IN (?, ?) ORDER BY id DESC LIMIT ? OFFSET ?",
+                    (stored_token_form(device_token), device_token, limit, offset),
                 )
             else:
                 cur.execute(
@@ -323,8 +440,11 @@ class DeskTwinDB:
             )
             return cur.rowcount
 
-    def resolve_approval(self, approval_id: int, approved: bool):
-        status = "approved" if approved else "rejected"
+    def resolve_approval(self, approval_id: int, approved: bool, status: str = None):
+        # status override (e.g. 'failed') records outcomes that are neither
+        # the user's approval nor rejection — the operation was approved
+        # but could not be carried out.
+        status = status or ("approved" if approved else "rejected")
         with self.cursor() as cur:
             cur.execute(
                 "UPDATE pending_approvals SET status = ?, resolved_at = ? WHERE id = ?",
@@ -561,7 +681,7 @@ class DeskTwinDB:
                     (file_path, direction, total_size_bytes, bytes_received, source_fingerprint,
                      device_token, status, created_at, last_progress_at, retention_hours)
                 VALUES (?, ?, ?, 0, ?, ?, 'in_progress', ?, ?, ?)
-            """, (file_path, direction, total_size_bytes, source_fingerprint, device_token,
+            """, (file_path, direction, total_size_bytes, source_fingerprint, stored_token_form(device_token),
                   now_iso(), now_iso(), retention_hours))
             return cur.lastrowid
 
@@ -625,7 +745,7 @@ class DeskTwinDB:
             cur.execute("""
                 INSERT INTO offline_command_batches (device_token, status, created_at)
                 VALUES (?, 'processing', ?)
-            """, (device_token, now_iso()))
+            """, (stored_token_form(device_token), now_iso()))
             batch_id = cur.lastrowid
 
             for index, command in enumerate(commands):
