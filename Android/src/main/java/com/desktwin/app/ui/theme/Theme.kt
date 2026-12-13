@@ -43,7 +43,7 @@ import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
 
-enum class ThemeArtStyle { ORBIT, CODE, EMBER, ORCHARD, LINK, APPLE }
+enum class ThemeArtStyle { ORBIT, CODE, EMBER, ORCHARD, LINK, APPLE, AURORA }
 enum class ThemeModePolicy { FOLLOW_APP, LIGHT, DARK }
 
 data class DeskTwinThemePreset(
@@ -92,6 +92,22 @@ val DeskTwinThemePresets = listOf(
         latinFontFamily = FontFamily(Font(R.font.desktwin_manrope)), arabicFontFamily = FontFamily(Font(R.font.arabic_noto_sans)),
         backdropRes = R.drawable.theme_desktwin, artStyle = ThemeArtStyle.LINK, modePolicy = ThemeModePolicy.FOLLOW_APP, motionScale = 1f,
         mark = "↗", surpriseAr = "كل اتصال حلو يبدأ بخطوة صغيرة.", surpriseEn = "Every good connection starts with a small step."
+    ),
+    DeskTwinThemePreset(
+        id = "aurora",
+        nameAr = "شفق قطبي",
+        nameEn = "Aurora Veil",
+        descriptionAr = "أشرطة شفق حية بتنساب فوق ليل قطبي عميق، بخط تحريري أنيق ولمسات نعناعية وبنفسجية.",
+        descriptionEn = "Living aurora ribbons drifting over a deep polar night, with elegant editorial type and mint-violet accents.",
+        accent = Color(0xFF0EA47A), accentDark = Color(0xFF2FE0B0), secondary = Color(0xFF7C6CF0),
+        lightBackground = Color(0xFFEDF4F1), darkBackground = Color(0xFF060D14),
+        lightSurface = Color(0xFFFFFFFF), darkSurface = Color(0xE9101B26),
+        lightVariant = Color(0xFFDCEBE3), darkVariant = Color(0xFF16232E),
+        lightText = Color(0xFF0C1F1A), darkText = Color(0xFFE9FBF4),
+        mutedLight = Color(0xFF5A6E66), mutedDark = Color(0xFFA7C4B8),
+        latinFontFamily = FontFamily(Font(R.font.ember_lora)), arabicFontFamily = FontFamily(Font(R.font.arabic_noto_kufi)),
+        backdropRes = R.drawable.theme_aurora, artStyle = ThemeArtStyle.AURORA, modePolicy = ThemeModePolicy.FOLLOW_APP, motionScale = 1.1f,
+        mark = "∿", surpriseAr = "الشفق لا يظهر إلا لمن ينتظر في الظلام بهدوء.", surpriseEn = "The aurora only shows itself to those who wait quietly in the dark."
     ),
     DeskTwinThemePreset(
         id = "cosmic",
@@ -190,6 +206,16 @@ fun deskTwinThemeIsDark(preset: DeskTwinThemePreset, selectedMode: String, syste
 
 val LocalDeskTwinThemePreset = staticCompositionLocalOf { DeskTwinThemePresets.first() }
 val LocalDeskTwinReduceMotion = staticCompositionLocalOf { false }
+val LocalMotionLevel = staticCompositionLocalOf { "full" }
+
+// قوة الأنيميشن اللي بيختارها المستخدم من الإعدادات: بتضرب مدد الحركة
+// الأساسية في المعامل ده، و"power" بتوقف الحركة تمامًا (0).
+fun motionLevelDurationScale(level: String): Float = when (level) {
+    "medium" -> 0.7f
+    "low" -> 0.5f
+    "power" -> 0f
+    else -> 1f
+}
 val LocalThemeMotionPhase = staticCompositionLocalOf<State<Float>?> { null }
 
 private val DeskTwinTypography = Typography()
@@ -205,8 +231,24 @@ private val ClarityTypography = Typography(
     labelSmall = TextStyle(fontWeight = FontWeight.Medium, fontSize = 13.sp, lineHeight = 18.sp)
 )
 
-private fun typographyFor(family: FontFamily, appleStyle: Boolean): Typography {
-    val typography = if (appleStyle) ClarityTypography else DeskTwinTypography
+private val AuroraTypography = Typography(
+    displaySmall = TextStyle(fontWeight = FontWeight.Light, fontSize = 34.sp, lineHeight = 40.sp),
+    headlineSmall = TextStyle(fontWeight = FontWeight.SemiBold, fontSize = 26.sp, lineHeight = 33.sp),
+    titleLarge = TextStyle(fontWeight = FontWeight.SemiBold, fontSize = 23.sp, lineHeight = 29.sp),
+    titleMedium = TextStyle(fontWeight = FontWeight.Medium, fontSize = 19.sp, lineHeight = 25.sp),
+    titleSmall = TextStyle(fontWeight = FontWeight.Medium, fontSize = 15.sp, lineHeight = 21.sp),
+    bodyLarge = TextStyle(fontWeight = FontWeight.Normal, fontSize = 16.5.sp, lineHeight = 24.sp),
+    bodyMedium = TextStyle(fontWeight = FontWeight.Normal, fontSize = 14.5.sp, lineHeight = 21.sp),
+    bodySmall = TextStyle(fontWeight = FontWeight.Normal, fontSize = 13.sp, lineHeight = 19.sp),
+    labelSmall = TextStyle(fontWeight = FontWeight.Medium, fontSize = 12.sp, lineHeight = 17.sp)
+)
+
+private fun typographyFor(family: FontFamily, appleStyle: Boolean, auroraStyle: Boolean = false): Typography {
+    val typography = when {
+        appleStyle -> ClarityTypography
+        auroraStyle -> AuroraTypography
+        else -> DeskTwinTypography
+    }
     return typography.copy(
         displayLarge = typography.displayLarge.copy(fontFamily = family),
         displayMedium = typography.displayMedium.copy(fontFamily = family),
@@ -231,6 +273,7 @@ private fun shapesFor(preset: DeskTwinThemePreset): Shapes {
         "code-studio" -> 12.dp
         "ember" -> 24.dp
         "orchard" -> 17.dp
+        "aurora" -> 26.dp
         "apple-monochrome" -> 16.dp
         else -> 20.dp
     }
@@ -269,6 +312,7 @@ fun DeskTwinTheme(
                         ThemeArtStyle.ORCHARD -> 16_000
                         ThemeArtStyle.APPLE -> 18_000
                         ThemeArtStyle.LINK -> 7_000
+                        ThemeArtStyle.AURORA -> 20_000
                     },
                     easing = LinearEasing
                 ),
@@ -319,7 +363,7 @@ fun DeskTwinTheme(
 
     MaterialTheme(
         colorScheme = colorScheme,
-        typography = typographyFor(themeFontFamily(preset, language), appleStyle),
+        typography = typographyFor(themeFontFamily(preset, language), appleStyle, preset.artStyle == ThemeArtStyle.AURORA),
         shapes = shapesFor(preset)
     ) {
         CompositionLocalProvider(
@@ -373,6 +417,7 @@ fun ThemeAmbientArtwork(
                         ThemeArtStyle.ORCHARD -> 16_000
                         ThemeArtStyle.APPLE -> 18_000
                         ThemeArtStyle.LINK -> 7_000
+                        ThemeArtStyle.AURORA -> 20_000
                     },
                     easing = LinearEasing
                 ),
@@ -501,6 +546,44 @@ fun ThemeAmbientArtwork(
                 drawCircle(ink, size.minDimension * 0.115f, appleCenter, style = Stroke(1.dp.toPx()))
                 drawCircle(highlight, size.minDimension * 0.075f, appleCenter, style = Stroke(1.dp.toPx()))
                 drawLine(ink, Offset(size.width * 0.08f, size.height * 0.82f), Offset(size.width * 0.92f, size.height * 0.82f), 1.dp.toPx())
+            }
+            ThemeArtStyle.AURORA -> {
+                // أشرطة شفق حية: ثلاث طبقات متموّجة بألوان الثيم بتنساب
+                // مع مرحلة الحركة المشتركة، ونجوم صغيرة بتلمع بينها.
+                val starColor = if (darkTheme) Color.White else preset.accent
+                listOf(0.08f to 0.30f, 0.22f to 0.12f, 0.47f to 0.36f, 0.63f to 0.16f, 0.85f to 0.42f, 0.93f to 0.08f, 0.36f to 0.55f, 0.71f to 0.62f).forEachIndexed { index, (x, y) ->
+                    val twinkle = 0.5f + 0.5f * sin((phase * 2f * PI + index * 1.7f).toFloat())
+                    drawCircle(starColor.copy(alpha = (if (darkTheme) 0.30f else 0.14f) * (0.35f + 0.65f * twinkle)), if (index % 3 == 0) 1.6.dp.toPx() else 1.05.dp.toPx(), Offset(size.width * x, size.height * y))
+                }
+                val ribbonColors = listOf(preset.accent, preset.secondary, preset.accentDark)
+                ribbonColors.forEachIndexed { layer, color ->
+                    val baseY = size.height * (0.06f + layer * 0.075f)
+                    val amplitude = size.height * (0.020f + layer * 0.008f)
+                    val band = size.height * (0.055f + layer * 0.016f)
+                    val waveShift = phase * 2f * PI.toFloat() * (1f + layer * 0.35f) + layer * 1.35f
+                    val ribbon = Path()
+                    val step = size.width / 36f
+                    ribbon.moveTo(0f, baseY + sin(waveShift) * amplitude)
+                    var x = 0f
+                    while (x <= size.width) {
+                        ribbon.lineTo(x, baseY + sin((x / size.width) * 2.4f * PI.toFloat() + waveShift) * amplitude)
+                        x += step
+                    }
+                    var xr = size.width
+                    while (xr >= 0f) {
+                        ribbon.lineTo(xr, baseY + band + sin((xr / size.width) * 2.4f * PI.toFloat() + waveShift + 0.55f) * amplitude)
+                        xr -= step
+                    }
+                    ribbon.close()
+                    drawPath(
+                        path = ribbon,
+                        brush = Brush.verticalGradient(
+                            listOf(color.copy(alpha = if (darkTheme) 0.13f else 0.07f), color.copy(alpha = 0f)),
+                            startY = baseY - amplitude,
+                            endY = baseY + band + amplitude
+                        )
+                    )
+                }
             }
             ThemeArtStyle.LINK -> {
                 val left = Offset(size.width * 0.70f, size.height * 0.22f)

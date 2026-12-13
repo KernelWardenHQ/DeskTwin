@@ -73,15 +73,20 @@ import com.desktwin.app.network.*
 import com.desktwin.app.ui.screens.*
 import com.desktwin.app.ui.theme.DeskTwinTheme
 import com.desktwin.app.ui.theme.LocalDeskTwinLanguage
+import com.desktwin.app.ui.theme.LocalMotionLevel
+import com.desktwin.app.ui.theme.motionLevelDurationScale
 import com.desktwin.app.ui.theme.deskTwinThemePreset
 import com.desktwin.app.ui.theme.deskTwinThemeIsDark
 import com.desktwin.app.ui.theme.ThemeArtStyle
 import com.desktwin.app.ui.theme.localizedText
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.sync.Semaphore
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.Job
@@ -219,6 +224,16 @@ private fun prioritizePairingEndpoints(context: Context, endpoints: List<Discove
         .map { it.value }
 }
 
+// قيم المظهر المحفوظة، بتتقرأ مرة واحدة بشكل متزامن قبل أول إطار
+// عشان التطبيق يفتح باختيار المستخدم على طول من غير وميض.
+private data class StartupPreferences(
+    val themeMode: String,
+    val themePreset: String,
+    val reduceMotion: Boolean,
+    val animationLevel: String,
+    val language: String
+)
+
 class MainActivity : ComponentActivity() {
 
     fun addFileShortcut(file: FileMetadata, language: String) {
@@ -265,14 +280,26 @@ class MainActivity : ComponentActivity() {
         com.desktwin.app.notifications.TransferNotifications.ensureChannel(applicationContext, "en")
         com.desktwin.app.notifications.ChatNotifications.ensureChannel(applicationContext, "en")
 
+        // اقرأ تفضيلات المظهر المحفوظة بشكل متزامن قبل أول إطار: الاعتماد
+        // على قيم افتراضية لحد ما DataStore يبث كان بيخلي التطبيق يفتح
+        // بالثيم الأساسي واللغة الافتراضية وبعدين يقفز لاختيار المستخدم.
+        val startupPrefs = runBlocking {
+            StartupPreferences(
+                themeMode = preferences.themeMode.first(),
+                themePreset = preferences.themePreset.first(),
+                reduceMotion = preferences.reduceMotion.first(),
+                animationLevel = preferences.animationLevel.first(),
+                language = preferences.language.first()
+            )
+        }
+
         setContent {
-            // Match the desktop's dark first frame while DataStore restores the
-            // saved theme; starting as light caused a visible white flash.
-            val themeMode by preferences.themeMode.collectAsState(initial = "dark")
-            val themePresetId by preferences.themePreset.collectAsState(initial = "desktwin")
-            val reduceMotion by preferences.reduceMotion.collectAsState(initial = false)
+            val themeMode by preferences.themeMode.collectAsState(initial = startupPrefs.themeMode)
+            val themePresetId by preferences.themePreset.collectAsState(initial = startupPrefs.themePreset)
+            val reduceMotion by preferences.reduceMotion.collectAsState(initial = startupPrefs.reduceMotion)
+            val animationLevel by preferences.animationLevel.collectAsState(initial = startupPrefs.animationLevel)
             val systemIsDark = isSystemInDarkTheme()
-            val language by preferences.language.collectAsState(initial = "en")
+            val language by preferences.language.collectAsState(initial = startupPrefs.language)
             val activeThemePreset = deskTwinThemePreset(themePresetId)
             val resolvedDarkTheme = deskTwinThemeIsDark(activeThemePreset, themeMode, systemIsDark)
             SideEffect {
@@ -291,7 +318,8 @@ class MainActivity : ComponentActivity() {
             }
             CompositionLocalProvider(
                 LocalLayoutDirection provides if (language == "ar") LayoutDirection.Rtl else LayoutDirection.Ltr,
-                LocalDeskTwinLanguage provides language
+                LocalDeskTwinLanguage provides language,
+                LocalMotionLevel provides animationLevel
             ) {
                 DeskTwinTheme(
                     darkTheme = resolvedDarkTheme,
@@ -344,6 +372,8 @@ fun DeskTwinApp(
 ) {
     val scope = rememberCoroutineScope()
     val uploadJobs = remember { mutableMapOf<String, Job>() }
+    // سقف الرفع المتزامن: 10 ملفات في نفس الوقت كحد أقصى، والباقي يستنى دوره
+    val uploadSemaphore = remember { Semaphore(10) }
     val context = androidx.compose.ui.platform.LocalContext.current
     val selectedThemeMode by preferences.themeMode.collectAsState(initial = "dark")
     val selectedThemePreset by preferences.themePreset.collectAsState(initial = "desktwin")
@@ -357,6 +387,8 @@ fun DeskTwinApp(
     val introVideoUri by preferences.introVideoUri.collectAsState(initial = null)
     val introMode by preferences.introMode.collectAsState(initial = "auto")
     val selectedFileViewMode by preferences.fileViewMode.collectAsState(initial = "list")
+    val autoStartUploadsEnabled by preferences.autoStartUploads.collectAsState(initial = false)
+    val animationLevel by preferences.animationLevel.collectAsState(initial = "full")
     val favoriteFolders by preferences.favoriteFolders.collectAsState(initial = emptyList())
     var showIntro by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) {
@@ -1108,15 +1140,24 @@ fun DeskTwinApp(
         }
     }
 
-    LaunchedEffect(connectionState) {
+    LaunchedEffect(connectionState, autoStartUploadsEnabled) {
         uploadQueue.queue.collect { list ->
             queuedUploads = list
             val connected = connectionState as? ConnectionState.Connected
             if (connected != null && list.isNotEmpty()) {
                 list.forEach { item ->
                     if (item.paused) return@forEach
+                    // بوابة الموافقة: الملف ميبدأش إلا لو المستخدم وافق عليه
+                    // (زرار بدء الإرسال أو الموافقة على الكل) أو فعّل البدء التلقائي
+                    if (!autoStartUploadsEnabled && !item.approved) return@forEach
+                    if (uploadJobs.containsKey(item.id)) return@forEach
                     uploadJobs[item.id] = scope.launch {
-                        val api = currentFileTransferApi() ?: return@launch
+                        val api = currentFileTransferApi()
+                        if (api == null) {
+                            uploadJobs.remove(item.id)
+                            return@launch
+                        }
+                        uploadSemaphore.withPermit {
                         // بنقيس السرعة الفعلية بمقارنة الوقت والحجم بين
                         // نداءين متتاليين لـ onProgress - مش رقم افتراضي
                         // أو ثابت، عشان التقدير يتغيّر مع سرعة الشبكة
@@ -1182,7 +1223,7 @@ fun DeskTwinApp(
                                 if (item.deleteAfterUpload) localFile.delete()
                                 uploadJobs.remove(item.id)
                             }
-                            is UploadOutcome.PendingApproval -> { }
+                            is UploadOutcome.PendingApproval -> { uploadJobs.remove(item.id) }
                             is UploadOutcome.Failed -> {
                                 uploadProgress = uploadProgress - item.id
                                 uploadEtaLabels = uploadEtaLabels - item.id
@@ -1192,6 +1233,7 @@ fun DeskTwinApp(
                                 )
                                 uploadJobs.remove(item.id)
                             }
+                        }
                         }
                     }
                 }
@@ -1384,10 +1426,10 @@ fun DeskTwinApp(
         modifier = Modifier.weight(1f),
         transitionSpec = {
             val preset = deskTwinThemePreset(selectedThemePreset)
-            if (reduceMotion) {
+            if (reduceMotion || animationLevel == "power") {
                 fadeIn(animationSpec = tween(0)) togetherWith fadeOut(animationSpec = tween(0))
             } else {
-            val durationScale = preset.motionScale
+            val durationScale = preset.motionScale * motionLevelDurationScale(animationLevel)
             val enterFromRight = pageForward != isRtl
             val enterDuration = (when (preset.artStyle) {
                 ThemeArtStyle.ORBIT -> 420
@@ -1396,6 +1438,7 @@ fun DeskTwinApp(
                 ThemeArtStyle.ORCHARD -> 300
                 ThemeArtStyle.APPLE -> 300
                 ThemeArtStyle.LINK -> 260
+                ThemeArtStyle.AURORA -> 380
             } * durationScale).toInt()
             val exitDuration = (enterDuration * 0.78f).toInt()
             val enter = when (preset.artStyle) {
@@ -1414,6 +1457,9 @@ fun DeskTwinApp(
                 ThemeArtStyle.LINK -> fadeIn(tween(enterDuration, easing = FastOutSlowInEasing)) +
                     slideInHorizontally(tween(enterDuration, easing = FastOutSlowInEasing)) { width -> (if (enterFromRight) width else -width) / 18 } +
                     scaleIn(tween(enterDuration, easing = FastOutSlowInEasing), initialScale = 0.985f)
+                ThemeArtStyle.AURORA -> fadeIn(tween(enterDuration, easing = FastOutSlowInEasing)) +
+                    scaleIn(tween(enterDuration, easing = FastOutSlowInEasing), initialScale = 0.98f) +
+                    slideInVertically(tween(enterDuration, easing = FastOutSlowInEasing)) { it / 30 }
             }
             val exit = when (preset.artStyle) {
                 ThemeArtStyle.ORBIT -> fadeOut(tween(exitDuration, easing = FastOutSlowInEasing)) +
@@ -1431,8 +1477,16 @@ fun DeskTwinApp(
                 ThemeArtStyle.LINK -> fadeOut(tween(exitDuration, easing = FastOutSlowInEasing)) +
                     slideOutHorizontally(tween(exitDuration, easing = FastOutSlowInEasing)) { width -> (if (enterFromRight) -width else width) / 24 } +
                     scaleOut(tween(exitDuration, easing = FastOutSlowInEasing), targetScale = 0.99f)
+                ThemeArtStyle.AURORA -> fadeOut(tween(exitDuration, easing = FastOutSlowInEasing)) +
+                    scaleOut(tween(exitDuration, easing = FastOutSlowInEasing), targetScale = 1.01f) +
+                    slideOutVertically(tween(exitDuration, easing = FastOutSlowInEasing)) { -it / 36 }
             }
-            enter togetherWith exit
+            if (animationLevel == "low") {
+                // الوضع المنخفض: اختفاء وظهور بس، من غير انزلاق أو تكبير
+                fadeIn(tween(enterDuration)) togetherWith fadeOut(tween(exitDuration))
+            } else {
+                enter togetherWith exit
+            }
             }
         },
         label = "DeskTwin page transition"
@@ -1988,7 +2042,11 @@ fun DeskTwinApp(
                     PendingUpload(
                         fileName = it.fileName, sizeBytes = it.sizeBytes,
                         mode = if (it.setAsWallpaper) UploadMode.SET_AS_WALLPAPER else if (it.deleteAfterUpload) UploadMode.COPY_AND_DELETE else UploadMode.COPY_KEEP_BOTH,
-                        status = if (connected != null) UploadStatus.UPLOADING else UploadStatus.WAITING_FOR_CONNECTION,
+                        status = when {
+                            connected == null -> UploadStatus.WAITING_FOR_CONNECTION
+                            uploadJobs.containsKey(it.id) || autoStartUploadsEnabled || it.approved -> UploadStatus.UPLOADING
+                            else -> UploadStatus.WAITING_TO_START
+                        },
                         progressFraction = uploadProgress[it.id] ?: 0f,
                         etaLabel = uploadEtaLabels[it.id],
                         paused = it.paused,
@@ -2010,10 +2068,18 @@ fun DeskTwinApp(
                 ,onTogglePause = { fileName ->
                     queuedUploads.firstOrNull { it.fileName == fileName }?.let { item ->
                         val pause = !item.paused
-                        if (pause) uploadJobs[item.id]?.cancel()
+                        if (pause) { uploadJobs[item.id]?.cancel(); uploadJobs.remove(item.id) }
                         scope.launch { uploadQueue.setPaused(item.id, pause) }
                     }
-                }
+                },
+                autoStartEnabled = autoStartUploadsEnabled,
+                onToggleAutoStart = { enabled -> scope.launch { preferences.saveAutoStartUploads(enabled) } },
+                onStartUpload = { fileName ->
+                    queuedUploads.firstOrNull { it.fileName == fileName }?.let { item ->
+                        scope.launch { uploadQueue.setApproved(item.id, true) }
+                    }
+                },
+                onApproveAll = { scope.launch { uploadQueue.approveAll() } }
             )
         }
 
@@ -2424,6 +2490,8 @@ fun DeskTwinApp(
                 ,themePresetId = selectedThemePreset
                 ,reduceMotion = reduceMotion
                 ,onReduceMotionChange = { value -> scope.launch { preferences.saveReduceMotion(value) } }
+                ,animationLevel = animationLevel
+                ,onAnimationLevelChange = { value -> scope.launch { preferences.saveAnimationLevel(value) } }
                 ,onThemesClick = { pushScreen(Screen.ThemeLibrary) }
                 ,onLanguageChange = { value -> scope.launch { preferences.saveLanguage(value) } }
                 ,onPlayIntro = { showIntro = true }

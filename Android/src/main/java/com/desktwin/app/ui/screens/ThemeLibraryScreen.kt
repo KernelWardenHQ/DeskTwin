@@ -443,6 +443,19 @@ private fun ThemeSignature(
                 )
                 drawCircle(cutoutColor, unit * 0.035f, center)
             }
+            ThemeArtStyle.AURORA -> {
+                listOf(preset.accent, preset.secondary, preset.accentDark).forEachIndexed { layer, color ->
+                    val wave = Path()
+                    val baseY = center.y + (layer - 1) * unit * 0.16f
+                    wave.moveTo(center.x - unit * 0.42f, baseY)
+                    var px = 0f
+                    while (px <= unit * 0.84f) {
+                        wave.lineTo(center.x - unit * 0.42f + px, baseY + kotlin.math.sin((px / unit) * 5.2f + layer * 1.2f).toFloat() * unit * 0.045f)
+                        px += unit * 0.06f
+                    }
+                    drawPath(wave, color.copy(alpha = 0.85f), style = Stroke(unit * 0.045f))
+                }
+            }
             ThemeArtStyle.LINK -> {
                 val deviceWidth = unit * 0.34f
                 val deviceHeight = unit * 0.58f
@@ -493,6 +506,7 @@ fun ThemeEasterEggDialog(preset: DeskTwinThemePreset, reduceMotion: Boolean, onD
                 ThemeArtStyle.ORCHARD -> 2_250
                 ThemeArtStyle.APPLE -> 2_150
                 ThemeArtStyle.LINK -> 2_000
+                ThemeArtStyle.AURORA -> 2_300
             }
             revealProgress.animateTo(1f, tween(duration, easing = FastOutSlowInEasing))
         }
@@ -514,6 +528,7 @@ fun ThemeEasterEggDialog(preset: DeskTwinThemePreset, reduceMotion: Boolean, onD
         ThemeArtStyle.CODE -> -12f + 12f * markProgress
         ThemeArtStyle.EMBER -> 54f - 54f * markProgress
         ThemeArtStyle.LINK -> -24f + 24f * markProgress
+        ThemeArtStyle.AURORA -> -8f + 16f * markProgress
         ThemeArtStyle.ORCHARD, ThemeArtStyle.APPLE -> 0f
     }
     val markShift = sceneProgress(progress, 0.56f, 0.79f)
@@ -652,6 +667,7 @@ private fun CinematicThemeScene(
         ThemeArtStyle.LINK -> tr("إشارة الاتصال", "DESKTWIN LINK")
         ThemeArtStyle.ORCHARD -> "ORCHARD"
         ThemeArtStyle.APPLE -> "DESKTWIN / CLARITY"
+        ThemeArtStyle.AURORA -> tr("شفق قطبي", "AURORA VEIL")
     }
     val sceneSubtitle = when (preset.artStyle) {
         ThemeArtStyle.ORBIT -> tr("من نقطة ضوء… يتسع المدار", "A point of light becomes a living orbit.")
@@ -660,6 +676,7 @@ private fun CinematicThemeScene(
         ThemeArtStyle.LINK -> tr("إشارة واحدة. جهازان. مساحة واحدة.", "One signal. Two devices. One shared space.")
         ThemeArtStyle.ORCHARD -> tr("أوراق هادئة، ومساحة تتنفس.", "Quiet leaves in a space that can breathe.")
         ThemeArtStyle.APPLE -> ""
+        ThemeArtStyle.AURORA -> tr("ضوء ينساب فوق ليل هادئ.", "Light drifting over a quiet polar night.")
     }
     val chips = when (preset.artStyle) {
         ThemeArtStyle.ORBIT -> listOf("STAR MAP", "GLASS / 07", "ORBIT 02")
@@ -668,6 +685,7 @@ private fun CinematicThemeScene(
         ThemeArtStyle.LINK -> listOf("PHONE", "PAIR OK", "DESKTOP")
         ThemeArtStyle.ORCHARD -> listOf("SAGE / 01", "LEAF · SOFT", "GARDEN")
         ThemeArtStyle.APPLE -> emptyList()
+        ThemeArtStyle.AURORA -> listOf("AURORA / 01", "MINT · VIOLET", "POLAR NIGHT")
     }
     val accent = if (preset.artStyle == ThemeArtStyle.EMBER) Color(0xFFFFA04A) else preset.accent
     val foreground = Color(0xFFF7F8FC)
@@ -979,6 +997,24 @@ private fun ThemeEasterScene(
                 val drift = kotlin.math.sin(ambient * 2f * PI + index).toFloat() * 6.dp.toPx()
                 drawCircle(Color(0xFF1D1D1F).copy(alpha = reveal * 0.09f), (1.6f + index % 2).dp.toPx(), Offset(size.width * x, size.height * y + drift))
             }
+            ThemeArtStyle.AURORA -> {
+                val reveal = sceneProgress(progress, 0.16f, 0.70f)
+                listOf(preset.accent, preset.secondary, preset.accentDark).forEachIndexed { layer, color ->
+                    val baseY = size.height * (0.24f + layer * 0.13f)
+                    val ribbon = Path()
+                    ribbon.moveTo(0f, baseY)
+                    var px = 0f
+                    while (px <= size.width) {
+                        ribbon.lineTo(px, baseY + kotlin.math.sin((px / size.width) * 4.4f + ambient * 6.28f + layer * 1.25f).toFloat() * size.height * 0.035f)
+                        px += size.width / 28f
+                    }
+                    drawPath(ribbon, color.copy(alpha = reveal * 0.5f), style = Stroke(2.2.dp.toPx()))
+                }
+                points.forEachIndexed { index, (x, y) ->
+                    val twinkle = 0.5f + 0.5f * kotlin.math.sin(ambient * 6.28f + index * 1.7f).toFloat()
+                    drawCircle(Color.White.copy(alpha = reveal * 0.35f * twinkle), if (index % 3 == 0) 1.7.dp.toPx() else 1.1.dp.toPx(), Offset(size.width * x, size.height * y))
+                }
+            }
             ThemeArtStyle.LINK -> {
                 val connect = sceneProgress(progress, 0.18f, 0.68f)
                 val left = Offset(size.width * 0.24f, size.height * 0.50f)
@@ -1026,6 +1062,7 @@ private fun fontLabel(id: String, isArabic: Boolean): String = when (id) {
     "cosmic" -> if (isArabic) "كُوفي · Space Grotesk" else "Space Grotesk · Kufi"
     "code-studio" -> if (isArabic) "JetBrains Mono · Noto Sans" else "JetBrains Mono · Noto Sans Arabic"
     "ember" -> if (isArabic) "لورا · نسخ" else "Lora · Naskh"
+    "aurora" -> if (isArabic) "لورا · كوفي" else "Lora · Kufi"
     "apple-monochrome" -> if (isArabic) "خط النظام · دعم العربية" else "Android system sans"
     "orchard" -> if (isArabic) "مانروب · نسخ عربي" else "Manrope · Noto Sans Arabic"
     else -> if (isArabic) "مانروب · نسخ عربي" else "Manrope · Noto Sans Arabic"
@@ -1036,5 +1073,6 @@ private fun motionLabel(id: String): String = when (id) {
     "cosmic" -> tr("مدارية", "Orbital")
     "code-studio" -> tr("سريعة", "Snappy")
     "ember" -> tr("ناعمة", "Soft")
+    "aurora" -> tr("منسابة", "Flowing")
     else -> tr("هادئة", "Calm")
 }

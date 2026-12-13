@@ -15,6 +15,31 @@ def certificate_paths() -> tuple[str, str]:
     return os.path.join(root, "server.crt"), os.path.join(root, "server.key")
 
 
+def _restrict_key_file(key_path: str) -> None:
+    """Best-effort: only the current user may read the TLS private key.
+
+    The key used to be written with default permissions, so any local
+    process/user could copy it and impersonate the PC to the phone
+    (defeating certificate pinning). Failures here must not break
+    startup — the service still runs, just without the tightening.
+    """
+    try:
+        if os.name == "nt":
+            import getpass
+            import subprocess
+            user = getpass.getuser()
+            if user:
+                subprocess.run(
+                    ["icacls", key_path, "/inheritance:r", "/grant:r", f"{user}:F"],
+                    capture_output=True, timeout=10,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+        else:
+            os.chmod(key_path, 0o600)
+    except Exception:
+        pass
+
+
 def ensure_certificate() -> tuple[str, str, str]:
     cert_path, key_path = certificate_paths()
     if not (os.path.isfile(cert_path) and os.path.isfile(key_path)):
@@ -32,6 +57,9 @@ def ensure_certificate() -> tuple[str, str, str]:
             f.write(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.TraditionalOpenSSL, serialization.NoEncryption()))
         with open(cert_path, "wb") as f:
             f.write(cert.public_bytes(serialization.Encoding.PEM))
+    if os.path.isfile(key_path):
+        # Also tightens keys written by older versions with loose ACLs.
+        _restrict_key_file(key_path)
     with open(cert_path, "rb") as f:
         fingerprint = hashlib.sha256(x509.load_pem_x509_certificate(f.read()).public_bytes(serialization.Encoding.DER)).hexdigest()
     return cert_path, key_path, fingerprint

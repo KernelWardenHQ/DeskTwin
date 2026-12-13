@@ -17,6 +17,8 @@ APP_SETTINGS_PATH = os.path.join(PROJECT_ROOT, "config", "app_settings.json")
 @dataclass
 class AppSettings:
     theme_mode: str = "dark"           # "dark" أو "light"
+    theme_preset: str = "desktwin"     # ثيم واجهة WinUI: "desktwin" أو "aurora" أو "cosmic" أو "codex" أو "ember"
+    animation_level: str = "full"      # قوة الأنيميشن في WinUI: "full" أو "medium" أو "low" أو "power"
     language: str = "en"                # "ar" أو "en" - واجهة فقط
     reduce_motion: bool = False
     intro_mode: str = "auto"  # auto, manual, off
@@ -49,6 +51,10 @@ class AppSettings:
             settings = cls(**{k: v for k, v in data.items() if k in cls.__dataclass_fields__})
             if settings.intro_mode not in {"auto", "manual", "off"}:
                 settings.intro_mode = "auto"
+            if settings.animation_level not in {"full", "medium", "low", "power"}:
+                settings.animation_level = "full"
+            if settings.theme_preset not in {"desktwin", "aurora", "cosmic", "codex", "ember"}:
+                settings.theme_preset = "desktwin"
             return settings
         except (json.JSONDecodeError, TypeError):
             return cls()  # ملف تالف - نرجع للافتراضي بدل ما نكسر التطبيق

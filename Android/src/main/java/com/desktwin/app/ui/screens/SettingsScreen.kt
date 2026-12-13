@@ -67,7 +67,9 @@ fun SettingsScreen(
     onIntroModeChange: (String) -> Unit,
     onShareDiagnosticsClick: () -> Unit,
     fileViewMode: String = "list",
-    onFileViewModeChange: (String) -> Unit = {}
+    onFileViewModeChange: (String) -> Unit = {},
+    animationLevel: String = "full",
+    onAnimationLevelChange: (String) -> Unit = {}
 ) {
     val activeThemePreset = deskTwinThemePreset(themePresetId)
     val appleStyle = activeThemePreset.artStyle == ThemeArtStyle.APPLE
@@ -181,6 +183,23 @@ fun SettingsScreen(
                         )
                     }
                     Switch(checked = reduceMotion, onCheckedChange = onReduceMotionChange)
+                }
+                Spacer(Modifier.height(14.dp))
+                Text(tr("قوة الأنيميشن", "Animation strength"), style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.SemiBold)
+                Text(
+                    tr("بتتحكم في سرعة وكمية الحركة في الواجهة كلها - الانتقالات والأزرار والقوائم", "Controls how much motion the whole interface uses — transitions, buttons and lists"),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth().padding(top = 10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    FilterChip(selected = animationLevel == "full", onClick = { onAnimationLevelChange("full") }, label = { Text(tr("تجربة كاملة", "Full experience")) })
+                    FilterChip(selected = animationLevel == "medium", onClick = { onAnimationLevelChange("medium") }, label = { Text(tr("متوسطة", "Medium")) })
+                    FilterChip(selected = animationLevel == "low", onClick = { onAnimationLevelChange("low") }, label = { Text(tr("منخفضة", "Low")) })
+                    FilterChip(selected = animationLevel == "power", onClick = { onAnimationLevelChange("power") }, label = { Text(tr("توفير الطاقة", "Power saving")) })
                 }
                 Spacer(Modifier.height(14.dp))
                 Text(tr("اللغة", "Language"), style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.SemiBold)

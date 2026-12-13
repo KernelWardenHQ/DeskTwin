@@ -43,13 +43,13 @@ class PhoneFileDownloadIntegrityTests(unittest.TestCase):
             "data": base64.b64encode(second).decode("ascii"),
         })
 
-        phone_fs.resolve_response({
+        self.loop.run_until_complete(phone_fs.resolve_response({
             "request_id": self.request_id,
             "type": "phone_fs_response",
             "success": True,
             "mode": "chunked",
             "size": len(first) + len(second),
-        })
+        }))
 
         result = self.future.result()
         self.assertTrue(result["success"])
@@ -72,25 +72,25 @@ class PhoneFileDownloadIntegrityTests(unittest.TestCase):
             "data": base64.b64encode(b"short").decode("ascii"),
         })
 
-        phone_fs.resolve_response({
+        self.loop.run_until_complete(phone_fs.resolve_response({
             "request_id": self.request_id,
             "type": "phone_fs_response",
             "success": True,
             "mode": "chunked",
             "size": 99,
-        })
+        }))
 
         self.assertFalse(self.future.result()["success"])
         self.assertFalse((Path(self.temp_dir.name) / f"{self.request_id}.part").exists())
 
     def test_empty_file_stream_returns_an_empty_download_file(self):
-        phone_fs.resolve_response({
+        self.loop.run_until_complete(phone_fs.resolve_response({
             "request_id": self.request_id,
             "type": "phone_fs_response",
             "success": True,
             "mode": "chunked",
             "size": 0,
-        })
+        }))
 
         result = self.future.result()
         self.assertTrue(result["success"])

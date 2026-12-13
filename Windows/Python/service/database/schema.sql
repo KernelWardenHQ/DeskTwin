@@ -143,7 +143,7 @@ CREATE TABLE IF NOT EXISTS pending_approvals (
     file_path       TEXT,
     new_value       TEXT,                    -- الاسم الجديد لو rename، أو مسار مؤقت لو create
     status          TEXT NOT NULL DEFAULT 'pending'
-                    CHECK (status IN ('pending', 'approved', 'rejected', 'expired')),
+                    CHECK (status IN ('pending', 'approved', 'rejected', 'expired', 'failed')),
     requested_at    TEXT NOT NULL,
     resolved_at     TEXT
 );
@@ -174,7 +174,7 @@ CREATE TABLE IF NOT EXISTS offline_commands (
     batch_id        INTEGER NOT NULL REFERENCES offline_command_batches(id),
     sequence_index  INTEGER NOT NULL,       -- ترتيب التنفيذ - نفس ترتيب الإنشاء وقت الأوفلاين بالظبط
     command_type    TEXT NOT NULL CHECK (command_type IN (
-                        'delete', 'rename', 'download', 'upload'
+                        'delete', 'rename', 'download', 'upload', 'copy', 'move'
                     )),
     file_path       TEXT NOT NULL,          -- المسار وقت إنشاء الأمر (على الكمبيوتر)
     new_value       TEXT,                   -- الاسم الجديد لو rename، أو target_folder لو upload
@@ -241,7 +241,7 @@ CREATE TABLE IF NOT EXISTS change_log (
     old_path        TEXT,                   -- في حالة move/rename
     old_hash        TEXT,
     new_hash        TEXT,
-    detected_by     TEXT NOT NULL CHECK (detected_by IN ('scanner','watcher','approval')),
+    detected_by     TEXT NOT NULL CHECK (detected_by IN ('scanner','watcher','approval','on_demand_content_request')),
     detected_at     TEXT NOT NULL
 );
 

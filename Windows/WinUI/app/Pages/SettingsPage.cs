@@ -19,8 +19,9 @@ public sealed class SettingsPage : Page
     private readonly ComboBox _introMode = new() { Width = 220 };
     private readonly ComboBox _activityLimit = new() { Width = 220 };
     private readonly ComboBox _transferRetention = new() { Width = 220 };
+    private readonly ComboBox _animationLevel = new() { Width = 220 };
+    private readonly ComboBox _themePreset = new() { Width = 220 };
     private readonly ToggleSwitch _autoStart = new() { Header = "تشغيل الخدمة عند فتح DeskTwin" };
-    private readonly ToggleSwitch _reduceMotion = new() { Header = "تقليل الحركة" };
     private readonly TextBlock _introPath = new() { Text = "لم يتم اختيار فيديو", TextTrimming = TextTrimming.CharacterEllipsis };
     private readonly TextBlock _commandDirectory = new() { Text = "سطح المكتب (افتراضي)", TextTrimming = TextTrimming.CharacterEllipsis };
     private readonly TextBlock _commandRequestExportDirectory = new() { Text = "اختيار المسار عند كل حفظ", TextTrimming = TextTrimming.CharacterEllipsis };
@@ -71,6 +72,41 @@ public sealed class SettingsPage : Page
         appearanceContent.Children.Add(Field("لغة التطبيق", _language));
         stack.Children.Add(appearance);
 
+        // الثيمات: نفس عيلة ثيمات أندرويد — كل ثيم ألوان وخط وشخصية
+        // حركة. التطبيق فوري للألوان (نفس كائنات الفرش بتتلوّن) ولقوة
+        // الحركة، والخط بيتبدل من جذر النافذة عند الإقلاع.
+        var themes = Card("الثيمات");
+        var themesContent = (StackPanel)themes.Child!;
+        themesContent.Children.Add(new TextBlock
+        {
+            Text = "كل ثيم له ألوانه وخطه وشخصيته في الحركة. الألوان والحركة بيتطبقوا فورًا، والخط بيكمل من أول إقلاع.",
+            Foreground = WinUIHelpers.Brush("TextFillColorSecondaryBrush"),
+            TextWrapping = TextWrapping.Wrap,
+        });
+        _themePreset.Items.Add(new ComboBoxItem { Content = "DeskTwin — الأساسي", Tag = "desktwin" });
+        _themePreset.Items.Add(new ComboBoxItem { Content = "الشفق القطبي — Aurora", Tag = "aurora" });
+        _themePreset.Items.Add(new ComboBoxItem { Content = "Cosmic — مداري (داكن دائمًا)", Tag = "cosmic" });
+        _themePreset.Items.Add(new ComboBoxItem { Content = "Codex — برمجي (داكن دائمًا)", Tag = "codex" });
+        _themePreset.Items.Add(new ComboBoxItem { Content = "Ember — جمر (فاتح دائمًا)", Tag = "ember" });
+        _themePreset.SelectionChanged += async (_, _) =>
+        {
+            if (_loading || _themePreset.SelectedItem is not ComboBoxItem item || item.Tag is not string value) return;
+            await SaveSelectionAsync(_themePreset, "theme_preset", value,
+                () =>
+                {
+                    AppTheme.SetCurrent(value);
+                    // إعادة تطبيق وضع التطبيق المحفوظ من النافذة نفسها:
+                    // جواها الثيم المفروض بياخد وضعه، والفرش بتتلوّن،
+                    // وخط الثيم ومورد التمييز بيتحدّثوا.
+                    var mode = _savedSettings.TryGetValue("theme_mode", out var savedMode) && savedMode as string == "light"
+                        ? ElementTheme.Light
+                        : ElementTheme.Dark;
+                    _applyTheme(mode);
+                });
+        };
+        themesContent.Children.Add(Field("ثيم الواجهة", _themePreset));
+        stack.Children.Add(themes);
+
         var account = Card("المستخدم المرتبط");
         ((StackPanel)account.Child!).Children.Add(_boundUser);
         stack.Children.Add(account);
@@ -82,10 +118,27 @@ public sealed class SettingsPage : Page
         startupContent.Children.Add(new TextBlock { Text = "التغيير يطبّق في المرة التالية التي تفتح فيها البرنامج.", FontSize = 12, Foreground = WinUIHelpers.Brush("TextFillColorSecondaryBrush") });
         stack.Children.Add(startup);
 
-        var motion = Card("إمكانية الوصول");
+        // قوة الأنيميشن: ليها مستهلك حقيقي دلوقتي — انتقالات الصفحات في
+        // MainWindow بتقرأ MotionSettings.Level، فالتحكم ده مش شكلي.
+        var motion = Card("الحركة والأنيميشن");
         var motionContent = (StackPanel)motion.Child!;
-        _reduceMotion.Toggled += async (_, _) => { if (!_loading) await SaveToggleAsync(_reduceMotion, "reduce_motion", _reduceMotion.IsOn); };
-        motionContent.Children.Add(_reduceMotion);
+        motionContent.Children.Add(new TextBlock
+        {
+            Text = "قوة انتقالات الصفحات وحركات الواجهة. «توفير الطاقة» يوقف الحركة تمامًا.",
+            Foreground = WinUIHelpers.Brush("TextFillColorSecondaryBrush"),
+            TextWrapping = TextWrapping.Wrap,
+        });
+        _animationLevel.Items.Add(new ComboBoxItem { Content = "تجربة كاملة", Tag = "full" });
+        _animationLevel.Items.Add(new ComboBoxItem { Content = "متوسطة", Tag = "medium" });
+        _animationLevel.Items.Add(new ComboBoxItem { Content = "منخفضة", Tag = "low" });
+        _animationLevel.Items.Add(new ComboBoxItem { Content = "توفير الطاقة", Tag = "power" });
+        _animationLevel.SelectionChanged += async (_, _) =>
+        {
+            if (_loading || _animationLevel.SelectedItem is not ComboBoxItem item || item.Tag is not string value) return;
+            await SaveSelectionAsync(_animationLevel, "animation_level", value,
+                () => MotionSettings.Level = value);
+        };
+        motionContent.Children.Add(Field("قوة الأنيميشن", _animationLevel));
         stack.Children.Add(motion);
 
         var activity = Card("سجل النشاط");
@@ -234,7 +287,6 @@ public sealed class SettingsPage : Page
         SelectByTag(_activityLimit, "300");
         SelectByTag(_transferRetention, "24");
         _autoStart.IsOn = true;
-        _reduceMotion.IsOn = false;
         _ = LoadAsync();
     }
 
@@ -250,13 +302,15 @@ public sealed class SettingsPage : Page
             var activityLimit = values["activity_log_limit"]?.GetValue<int>() ?? 300;
             var transferRetention = values["incomplete_transfer_retention_hours"]?.GetValue<int>() ?? 24;
             var autoStart = values["auto_start_service"]?.GetValue<bool>() ?? true;
-            var reduceMotion = values["reduce_motion"]?.GetValue<bool>() ?? false;
+            var animationLevel = values["animation_level"]?.GetValue<string>() ?? "full";
+            var themePreset = values["theme_preset"]?.GetValue<string>() ?? "desktwin";
             _savedSettings["language"] = language;
             _savedSettings["intro_mode"] = introMode;
             _savedSettings["activity_log_limit"] = activityLimit;
             _savedSettings["incomplete_transfer_retention_hours"] = transferRetention;
             _savedSettings["auto_start_service"] = autoStart;
-            _savedSettings["reduce_motion"] = reduceMotion;
+            _savedSettings["animation_level"] = animationLevel;
+            _savedSettings["theme_preset"] = themePreset;
             _savedSettings["custom_intro_video"] = values["custom_intro_video"]?.GetValue<string>() ?? "";
             _savedSettings["command_draft_directory"] = values["command_draft_directory"]?.GetValue<string>() ?? "";
             _savedSettings["command_request_export_directory"] = values["command_request_export_directory"]?.GetValue<string>() ?? "";
@@ -273,8 +327,11 @@ public sealed class SettingsPage : Page
             SelectByTag(_introMode, introMode);
             SelectByTag(_activityLimit, activityLimit.ToString(CultureInfo.InvariantCulture));
             SelectByTag(_transferRetention, transferRetention.ToString(CultureInfo.InvariantCulture));
+            SelectByTag(_animationLevel, animationLevel);
+            MotionSettings.Level = animationLevel;
+            SelectByTag(_themePreset, themePreset);
+            AppTheme.SetCurrent(themePreset);
             _autoStart.IsOn = autoStart;
-            _reduceMotion.IsOn = reduceMotion;
             _selectedIntroPath = values["custom_intro_video"]?.GetValue<string>() ?? "";
             _introPath.Text = string.IsNullOrWhiteSpace(_selectedIntroPath)
                 ? WinUIStrings.Translate("لم يتم اختيار فيديو", "No video selected")
@@ -512,7 +569,7 @@ public sealed class SettingsPage : Page
         var border = new Border
         {
             Padding = new Thickness(18),
-            CornerRadius = new CornerRadius(12),
+            CornerRadius = new CornerRadius(AppTheme.Current.CardCornerRadius),
             Background = WinUIHelpers.Brush("CardBackgroundFillColorDefaultBrush"),
             BorderBrush = WinUIHelpers.Brush("CardStrokeColorDefaultBrush"),
             BorderThickness = new Thickness(1),

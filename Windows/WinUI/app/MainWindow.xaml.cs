@@ -4,6 +4,10 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Imaging;
+using Microsoft.UI.Xaml.Hosting;
+using Microsoft.Graphics.Canvas.Effects;
+using Microsoft.UI.Composition;
+using System.Numerics;
 using Microsoft.Windows.AppNotifications;
 using Microsoft.Windows.AppNotifications.Builder;
 using XamlRectangle = Microsoft.UI.Xaml.Shapes.Rectangle;
@@ -22,6 +26,24 @@ using Windows.Graphics.Imaging;
 using WinRT.Interop;
 
 namespace DeskTwin.WinUI;
+
+// قوة الأنيميشن اللي بيختارها المستخدم من الإعدادات (animation_level):
+// بتتحكم في انتقالات الصفحات، و"power" بتوقفها تمامًا. مدة الدخول
+// الأساسية وارتفاع الصعود بييجوا من الثيم الحالي (AppTheme)، وقوة
+// الأنيميشن بتقيس عليهم — فالعقد ثابت: المستويات الأربعة دايمًا
+// شغالة فوق أي ثيم، و"power" بتوقف كل حاجة.
+public static class MotionSettings
+{
+    public static string Level { get; set; } = "full";
+    public static int EntranceDurationMs => Level switch
+    {
+        "medium" => (int)(AppTheme.Current.EntranceBaseMs * 0.7),
+        "low" => 150,
+        "power" => 0,
+        _ => AppTheme.Current.EntranceBaseMs,
+    };
+    public static float EntranceRise => Level == "low" ? 10f : AppTheme.Current.EntranceRise;
+}
 
 public sealed partial class MainWindow : Window
 {
@@ -53,6 +75,7 @@ public sealed partial class MainWindow : Window
         // Apply an explicit theme before the first frame is presented. This
         // prevents the system's light default from flashing behind dark text.
         ApplyTheme(_currentTheme);
+        AmbientBackground.Attach(AmbientCanvas);
         Title = "DeskTwin";
         SystemBackdrop = new MicaBackdrop();
         _appWindow = GetAppWindow();
@@ -150,6 +173,9 @@ public sealed partial class MainWindow : Window
         {
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
             settings = await _bridge.CallAsync("get_settings", cancellationToken: timeout.Token) as JsonObject;
+            // الثيم بيتعيّن قبل أول تطبيق للألوان عشان التطبيق يفتح
+            // بثيم المستخدم على طول، من غير وميض الثيم الافتراضي.
+            AppTheme.SetCurrent(settings?["theme_preset"]?.GetValue<string>());
             ApplyTheme(settings?["theme_mode"]?.GetValue<string>() == "light" ? ElementTheme.Light : ElementTheme.Dark);
             ApplyLanguage(settings?["language"]?.GetValue<string>() ?? "en", refreshPage: false);
         }
@@ -166,6 +192,8 @@ public sealed partial class MainWindow : Window
         var height = Math.Clamp(settings?["window_height"]?.GetValue<int>() ?? 780, 600, 5000);
         _appWindow.Resize(new Windows.Graphics.SizeInt32(width, height));
         Navigation.IsPaneOpen = settings?["sidebar_collapsed"]?.GetValue<bool>() != true;
+        MotionSettings.Level = settings?["animation_level"]?.GetValue<string>() ?? "full";
+        AmbientBackground.SyncPausedState(AmbientCanvas);
         var savedPage = settings?["last_active_view"]?.GetValue<string>() ?? "dashboard";
         var selectedPage = Navigation.MenuItems.OfType<NavigationViewItem>()
             .FirstOrDefault(item => Equals(item.Tag, savedPage)) ?? Navigation.MenuItems[0] as NavigationViewItem;
@@ -327,7 +355,7 @@ public sealed partial class MainWindow : Window
         AppHeader.Visibility = phoneWorkspace ? Visibility.Collapsed : Visibility.Visible;
         FooterText.Visibility = phoneWorkspace ? Visibility.Collapsed : Visibility.Visible;
         Navigation.IsPaneVisible = !phoneWorkspace;
-        ContentFrame.Content = page switch
+        var newPage = (Page)(page switch
         {
             "dashboard" => new DashboardPage(_bridge, _currentTheme),
             "folders" => new FoldersPage(_bridge),
@@ -343,10 +371,148 @@ public sealed partial class MainWindow : Window
             "integration" => new IntegrationPage(_bridge),
             "settings" => new SettingsPage(_bridge, ApplyTheme, ApplyLanguageFromSettings, PlayIntroVideoAsync),
             _ => new ComingSoonPage(),
-        };
-        WinUIStrings.Localize(ContentFrame.Content as UIElement);
+        });
+        WinUIStrings.Localize(newPage);
+        TransitionToPage(newPage);
         UpdateBackNavigationState();
         if (persist) _ = PersistSettingAsync("last_active_view", page);
+    }
+
+    private int _pageTransitionVersion;
+    private CompositionEffectBrush? _veilBlurBrush;
+
+    // انتقال الصفحات: القديمة بتختفي تدريجيًا (فيد أوت) مع طبقة بلور
+    // خفيفة فوق المحتوى، وبعدين الجديدة بتدخل بحركة الصعود. رقم نسخة
+    // الانتقال بيحمي من التداخل لو المستخدم تنقّل بسرعة ورا بعضه.
+    private void TransitionToPage(Page newPage)
+    {
+        var version = ++_pageTransitionVersion;
+        var durationMs = MotionSettings.EntranceDurationMs;
+        var oldPage = ContentFrame.Content as UIElement;
+        if (oldPage is null || durationMs <= 0)
+        {
+            ContentFrame.Content = newPage;
+            AnimatePageEntrance();
+            return;
+        }
+        _ = TransitionToPageAsync(newPage, oldPage, version, durationMs);
+    }
+
+    private async Task TransitionToPageAsync(Page newPage, UIElement oldPage, int version, int durationMs)
+    {
+        var fadeOutMs = Math.Clamp(durationMs / 3, 80, 140);
+        StartBlurVeil(fadeOutMs + durationMs, version);
+        try
+        {
+            var oldVisual = ElementCompositionPreview.GetElementVisual(oldPage);
+            var fadeOut = oldVisual.Compositor.CreateScalarKeyFrameAnimation();
+            fadeOut.InsertKeyFrame(1f, 0f);
+            fadeOut.Duration = TimeSpan.FromMilliseconds(fadeOutMs);
+            fadeOut.Target = "Opacity";
+            oldVisual.StartAnimation("Opacity", fadeOut);
+        }
+        catch { }
+        await Task.Delay(fadeOutMs);
+        if (version != _pageTransitionVersion) return;
+        ContentFrame.Content = newPage;
+        AnimatePageEntrance();
+    }
+
+    // طبقة بلور خفيفة (Win2D GaussianBlur فوق الخلفية الحية) بتظهر
+    // أثناء الانتقال بس وبتختفي بعده. أي فشل هنا بيتلغي بهدوء
+    // والانتقال بيكمل من غير بلور — البلور تجميل مش وظيفة.
+    private void StartBlurVeil(int totalMs, int version)
+    {
+        try
+        {
+            if (MotionSettings.Level is "low" or "power") return;
+            var visual = ElementCompositionPreview.GetElementVisual(TransitionVeil);
+            var compositor = visual.Compositor;
+            if (_veilBlurBrush is null)
+            {
+                var backdrop = compositor.CreateBackdropBrush();
+                var effect = new GaussianBlurEffect
+                {
+                    Name = "Blur",
+                    BlurAmount = 0f,
+                    BorderMode = EffectBorderMode.Hard,
+                    Source = new CompositionEffectSourceParameter("Backdrop")
+                };
+                var factory = compositor.CreateEffectFactory(effect, new[] { "Blur.BlurAmount" });
+                _veilBlurBrush = factory.CreateBrush();
+                _veilBlurBrush.SetSourceParameter("Backdrop", backdrop);
+                var sprite = compositor.CreateSpriteVisual();
+                sprite.RelativeSizeAdjustment = new Vector2(1f, 1f);
+                sprite.Brush = _veilBlurBrush;
+                ElementCompositionPreview.SetElementChildVisual(TransitionVeil, sprite);
+            }
+            TransitionVeil.Visibility = Visibility.Visible;
+            var peak = (MotionSettings.Level == "medium" ? 6f : 9f) * AppTheme.Current.BlurPeakFactor;
+            var blur = compositor.CreateScalarKeyFrameAnimation();
+            blur.InsertKeyFrame(0f, 0f);
+            blur.InsertKeyFrame(0.35f, peak);
+            blur.InsertKeyFrame(1f, 0f);
+            blur.Duration = TimeSpan.FromMilliseconds(totalMs);
+            _veilBlurBrush.Properties.StartAnimation("Blur.BlurAmount", blur);
+            _ = HideVeilAfterAsync(totalMs, version);
+        }
+        catch { TransitionVeil.Visibility = Visibility.Collapsed; }
+    }
+
+    private async Task HideVeilAfterAsync(int totalMs, int version)
+    {
+        await Task.Delay(totalMs + 60);
+        if (version == _pageTransitionVersion)
+            TransitionVeil.Visibility = Visibility.Collapsed;
+    }
+
+    // دخول الصفحة الجديدة: تظهر تدريجيًا وهي طالعة من تحت لفوق بخفة،
+    // بقوة حسب إعداد الأنيميشن. ملحوظة: بلور حقيقي للصفحة اللي بتخرج
+    // محتاج مكتبة Win2D غير مضافة للمشروع، فالانتقال هنا فيد + صعود
+    // + إحساس عمق من الشفافية، مش بلور فعلي.
+    private void AnimatePageEntrance()
+    {
+        if (ContentFrame.Content is not FrameworkElement element) return;
+        var durationMs = MotionSettings.EntranceDurationMs;
+        if (durationMs <= 0) return;
+        if (element.IsLoaded)
+        {
+            AnimatePageVisual(element, durationMs);
+            return;
+        }
+        element.Loaded += OnLoadedForEntrance;
+        void OnLoadedForEntrance(object sender, RoutedEventArgs args)
+        {
+            element.Loaded -= OnLoadedForEntrance;
+            AnimatePageVisual(element, durationMs);
+        }
+    }
+
+    private static void AnimatePageVisual(UIElement element, int durationMs)
+    {
+        try
+        {
+            var rise = MotionSettings.EntranceRise;
+            var visual = ElementCompositionPreview.GetElementVisual(element);
+            var compositor = visual.Compositor;
+            var easing = compositor.CreateCubicBezierEasingFunction(new Vector2(0.4f, 0f), new Vector2(0.2f, 1f));
+            var duration = TimeSpan.FromMilliseconds(durationMs);
+            visual.Opacity = 0f;
+            visual.Offset = new Vector3(0f, rise, 0f);
+            var fade = compositor.CreateScalarKeyFrameAnimation();
+            fade.InsertKeyFrame(0f, 0f);
+            fade.InsertKeyFrame(1f, 1f, easing);
+            fade.Duration = duration;
+            fade.Target = "Opacity";
+            var slide = compositor.CreateVector3KeyFrameAnimation();
+            slide.InsertKeyFrame(0f, new Vector3(0f, rise, 0f));
+            slide.InsertKeyFrame(1f, Vector3.Zero, easing);
+            slide.Duration = duration;
+            slide.Target = "Offset";
+            visual.StartAnimation("Opacity", fade);
+            visual.StartAnimation("Offset", slide);
+        }
+        catch { }
     }
 
     private void NavigateToPage(string page)
@@ -547,19 +713,31 @@ public sealed partial class MainWindow : Window
 
     private void ApplyTheme(ElementTheme theme)
     {
+        // الثيمات المفروضة الوضع (Cosmic وCodex داكن، Ember فاتح)
+        // بتتجاوز الوضع المطلوب هنا، في نقطة واحدة لكل التطبيق.
+        theme = AppTheme.EffectiveTheme(theme);
         _currentTheme = theme;
         WinUIHelpers.SetTheme(theme);
+        // الخلفية الأساسية بقت من طبقة الخلفية الحية (AmbientCanvas)
+        // مش من فرشاة ساكنة — الجذور تحت بتتظبط شفافة عشان تسيبها
+        // ترسم لون الخلفية والحركة من ورا الأسطح الشفافة جزئيًا.
+        // خط الثيم بيتطبق من مورد الخط الافتراضي للعناصر — الـGrid
+        // نفسه معندوش FontFamily في WinUI، والعناصر الجديدة بتاخد
+        // الخط من المورد ده وقت إنشائها.
+        Application.Current.Resources["ContentControlThemeFontFamily"] = AppTheme.FontFamily;
+        AppTheme.ApplyAccentResources();
         RootGrid.RequestedTheme = theme;
-        RootGrid.Background = WinUIHelpers.Brush("AppBackground");
+        RootGrid.Background = null;
         Navigation.RequestedTheme = theme;
         Navigation.Background = WinUIHelpers.Brush("AppBackground");
         ContentFrame.RequestedTheme = theme;
-        ContentFrame.Background = WinUIHelpers.Brush("AppBackground");
+        ContentFrame.Background = null;
         if (ContentFrame.Content is DashboardPage dashboard) dashboard.ApplyTheme(theme);
     }
 
     private async Task RefreshStatusAsync()
     {
+        AmbientBackground.SyncPausedState(AmbientCanvas);
         if (_refreshInProgress) return;
         _refreshInProgress = true;
         JsonNode? state;
@@ -2506,7 +2684,15 @@ internal static class WinUIHelpers
     public static void SetTheme(ElementTheme theme)
     {
         _theme = theme;
-        foreach (var pair in ThemeBrushes) pair.Value.Color = ResolveColor(pair.Key, theme);
+        RefreshBrushes();
+    }
+
+    // إعادة تلوين كل الفرش المحفوظة بالقيم الحالية — بتتنده لما الوضع
+    // (فاتح/داكن) يتغير أو لما الثيم نفسه يتغير من الإعدادات، فالألوان
+    // الجديدة بتوصل لكل العناصر فورًا لأنها نفس كائنات الفرش.
+    public static void RefreshBrushes()
+    {
+        foreach (var pair in ThemeBrushes) pair.Value.Color = ResolveColor(pair.Key, _theme);
     }
 
     private static Windows.UI.Color ResolveColor(string key, ElementTheme theme)
@@ -2514,6 +2700,10 @@ internal static class WinUIHelpers
         var dark = theme == ElementTheme.Dark;
         if (key.Contains("Transparent", StringComparison.OrdinalIgnoreCase))
             return Windows.UI.Color.FromArgb(0, 0, 0, 0);
+        // الثيم الحالي له الأولوية على الجدول الافتراضي؛ أي مفتاح
+        // الثيم مش معرّفه بيكمل من الجدول زي ما هو.
+        if (AppTheme.TryResolve(key, dark, out var presetColor))
+            return Windows.UI.Color.FromArgb(AlphaFor(key), (byte)presetColor.r, (byte)presetColor.g, (byte)presetColor.b);
         var (r, g, b) = key switch
         {
             "AppBackground" => dark ? (15, 23, 36) : (244, 247, 251),
@@ -2557,7 +2747,19 @@ internal static class WinUIHelpers
             "SubtleFillColorDisabledBrush" => dark ? (31, 41, 54) : (232, 235, 239),
             _ => ResolveFallbackColor(key, dark),
         };
-        return Windows.UI.Color.FromArgb(255, (byte)r, (byte)g, (byte)b);
+        return Windows.UI.Color.FromArgb(AlphaFor(key), (byte)r, (byte)g, (byte)b);
+    }
+
+    // خلفية الصفحات شفافة جزئيًا عشان حركة الخلفية الحية تتسرب منها،
+    // وبقية المفاتيح معتمة بالكامل.
+    private static byte AlphaFor(string key) => key == "AppBackground" ? (byte)218 : (byte)255;
+
+    // النسخة المعتمة من أي لون — طبقة الخلفية الحية بترسم بيها لون
+    // الأساس والتوهجات من غير شفافية.
+    public static Windows.UI.Color OpaqueColor(string key)
+    {
+        var color = ResolveColor(key, _theme);
+        return Windows.UI.Color.FromArgb(255, color.R, color.G, color.B);
     }
 
     private static (int r, int g, int b) ResolveFallbackColor(string key, bool dark)
@@ -2570,7 +2772,7 @@ internal static class WinUIHelpers
         if (key.Contains("Success", StringComparison.OrdinalIgnoreCase)) return dark ? (92, 218, 164) : (20, 125, 82);
         if (key.Contains("Caution", StringComparison.OrdinalIgnoreCase) || key.Contains("Warning", StringComparison.OrdinalIgnoreCase))
             return dark ? (255, 205, 115) : (142, 76, 12);
-        if (key.Contains("Accent", StringComparison.OrdinalIgnoreCase)) return dark ? (40, 105, 183) : (30, 90, 168);
+        if (key.Contains("Accent", StringComparison.OrdinalIgnoreCase)) return AppTheme.FallbackAccent(dark);
         if (key.Contains("Stroke", StringComparison.OrdinalIgnoreCase) || key.Contains("Border", StringComparison.OrdinalIgnoreCase))
             return dark ? (52, 69, 92) : (216, 225, 236);
         if (key.Contains("Fill", StringComparison.OrdinalIgnoreCase) || key.Contains("Layer", StringComparison.OrdinalIgnoreCase)
@@ -2596,7 +2798,7 @@ internal static class WinUIHelpers
     public static Border Card() => new()
     {
         Padding = new Thickness(18),
-        CornerRadius = new CornerRadius(12),
+        CornerRadius = new CornerRadius(AppTheme.Current.CardCornerRadius),
         Background = WinUIHelpers.Brush("CardBackgroundFillColorDefaultBrush"),
         BorderBrush = WinUIHelpers.Brush("CardStrokeColorDefaultBrush"),
         BorderThickness = new Thickness(1),
@@ -2618,6 +2820,11 @@ internal static class WinUIStrings
     {
         ["الإعدادات"] = "Settings", ["تفضيلات واجهة WinUI وخيارات بدء الخدمة."] = "WinUI preferences and service startup options.", ["لسه محدش اتربط"] = "No user is linked yet",
         ["المظهر"] = "Appearance", ["فاتح — أزرق وأبيض"] = "Light — blue and white", ["داكن"] = "Dark",
+        ["الثيمات"] = "Themes", ["ثيم الواجهة"] = "Interface theme",
+        ["كل ثيم له ألوانه وخطه وشخصيته في الحركة. الألوان والحركة بيتطبقوا فورًا، والخط بيكمل من أول إقلاع."] = "Each theme has its own colors, font, and motion character. Colors and motion apply right away; the font settles in from the next launch.",
+        ["DeskTwin — الأساسي"] = "DeskTwin — Default", ["الشفق القطبي — Aurora"] = "Aurora Veil",
+        ["Cosmic — مداري (داكن دائمًا)"] = "Cosmic (always dark)", ["Codex — برمجي (داكن دائمًا)"] = "Codex (always dark)",
+        ["Ember — جمر (فاتح دائمًا)"] = "Ember (always light)",
         ["العربية"] = "Arabic", ["لغة التطبيق"] = "App language", ["سمة التطبيق"] = "App theme",
         ["بدء التشغيل"] = "Startup", ["تشغيل الخدمة عند فتح DeskTwin"] = "Start service when DeskTwin opens",
         ["التغيير يطبّق في المرة التالية التي تفتح فيها البرنامج."] = "This change takes effect the next time you open the app.",

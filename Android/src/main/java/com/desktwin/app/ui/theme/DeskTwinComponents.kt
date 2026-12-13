@@ -1,7 +1,9 @@
 package com.desktwin.app.ui.theme
 
 import androidx.compose.animation.core.Spring
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
@@ -29,7 +31,10 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.composed
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalDensity
+import kotlin.math.sin
 import androidx.compose.ui.unit.dp
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.border
@@ -80,8 +85,26 @@ fun DeskTwinScreenHeader(title: String, onBack: () -> Unit) {
 
 /** Idle sway was removed so cards and file rows stay visually still. */
 @Composable
-fun Modifier.themeIdleMotion(amplitudeDp: Float = 1f, phaseOffset: Float? = null): Modifier {
-    return this
+/**
+ * حركة خاملة خفيفة: العنصر "بيتنفس" رأسيًا مع مرحلة الحركة المشتركة
+ * بتاعة الثيم (نفس المرحلة اللي بتحرك فن الخلفية)، فكل العناصر
+ * بتتحرك بتناغم بدل ما كل عنصر يعمل انتقال خاص بيه. الترجمة بتتم
+ * في طبقة الرسوميات فمفيش إعادة تركيب ولا قياس مع كل إطار.
+ * بتتوقف تمامًا مع تقليل الحركة أو ثيم Apple (المرحلة null)،
+ * ومع مستوى أنيميشن "منخفض" أو "توفير الطاقة" من الإعدادات.
+ */
+fun Modifier.themeIdleMotion(amplitudeDp: Float = 1f, phaseOffset: Float? = null): Modifier = composed {
+    val phase = LocalThemeMotionPhase.current
+    val level = LocalMotionLevel.current
+    if (phase == null || amplitudeDp == 0f || level == "power" || level == "low") {
+        this
+    } else {
+        val amplitudePx = with(LocalDensity.current) { amplitudeDp.dp.toPx() }
+        val offset = phaseOffset ?: 0f
+        this.graphicsLayer {
+            translationY = sin((phase.value + offset) * (2f * Math.PI.toFloat())) * amplitudePx
+        }
+    }
 }
 
 @Composable
@@ -97,6 +120,7 @@ fun DeskTwinPrimaryButton(text: String, loading: Boolean = false, enabled: Boole
         ThemeArtStyle.ORCHARD -> 0.982f
         ThemeArtStyle.APPLE -> 0.982f
         ThemeArtStyle.LINK -> 0.975f
+        ThemeArtStyle.AURORA -> 0.978f
     }
     val springStiffness = when (preset.artStyle) {
         ThemeArtStyle.ORBIT -> 340f
@@ -105,6 +129,7 @@ fun DeskTwinPrimaryButton(text: String, loading: Boolean = false, enabled: Boole
         ThemeArtStyle.ORCHARD -> 420f
         ThemeArtStyle.APPLE -> 420f
         ThemeArtStyle.LINK -> 520f
+        ThemeArtStyle.AURORA -> 300f
     }
     val pressScale by animateFloatAsState(
         targetValue = if (isPressed && enabled && !loading && !reduceMotion) pressedScale else 1f,
@@ -113,6 +138,13 @@ fun DeskTwinPrimaryButton(text: String, loading: Boolean = false, enabled: Boole
             stiffness = springStiffness * preset.motionScale.coerceAtLeast(0.5f)
         ),
         label = "DeskTwin button press"
+    )
+    // تفاعل لوني مع الضغط: لون الزرار بيغمق بسرعة وهو مضغوط،
+    // بجانب حركة الحجم النابضة الموجودة أصلًا
+    val containerColor by animateColorAsState(
+        targetValue = if (isPressed && enabled && !loading) MaterialTheme.colorScheme.primary.copy(alpha = 0.78f) else MaterialTheme.colorScheme.primary,
+        animationSpec = if (reduceMotion) androidx.compose.animation.core.snap() else tween(160),
+        label = "DeskTwin primary button color"
     )
     Button(
         onClick = onClick,
@@ -124,7 +156,7 @@ fun DeskTwinPrimaryButton(text: String, loading: Boolean = false, enabled: Boole
         }.themeIdleMotion(amplitudeDp = if (isPressed) 0f else 1.2f),
         shape = MaterialTheme.shapes.small,
         contentPadding = PaddingValues(horizontal = 18.dp, vertical = 12.dp),
-        colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary)
+        colors = ButtonDefaults.buttonColors(containerColor = containerColor)
     ) {
         Text(if (loading) tr("جارٍ التنفيذ…", "Working…") else text)
     }

@@ -9,9 +9,9 @@ from fastapi.responses import FileResponse, StreamingResponse
 
 
 class TransferFileResponse(FileResponse):
-    """Use 1 MiB reads for large file downloads instead of 64 KiB defaults."""
+    """Use 4 MiB reads for large file downloads instead of 64 KiB defaults."""
 
-    chunk_size = 1024 * 1024
+    chunk_size = 4 * 1024 * 1024
 
 
 def parse_byte_range(range_header: str | None, size: int) -> tuple[int, int, bool]:
@@ -57,7 +57,12 @@ def _iter_file_range(path: str, start: int, length: int, chunk_size: int = 1024 
             yield chunk
 
 
-def file_range_response(path: str, filename: str, range_header: str | None) -> StreamingResponse:
+def file_range_response(
+    path: str,
+    filename: str,
+    range_header: str | None,
+    chunk_size: int = 1024 * 1024,
+) -> StreamingResponse:
     """Serve a video lazily, honoring Media3's Range seeks without loading it all."""
     size = os.path.getsize(path)
     start, end, partial = parse_byte_range(range_header, size)
@@ -72,7 +77,7 @@ def file_range_response(path: str, filename: str, range_header: str | None) -> S
         headers["Content-Range"] = f"bytes {start}-{end}/{size}"
     media_type = mimetypes.guess_type(filename)[0] or "application/octet-stream"
     return StreamingResponse(
-        _iter_file_range(path, start, length),
+        _iter_file_range(path, start, length, chunk_size),
         status_code=206 if partial else 200,
         headers=headers,
         media_type=media_type,

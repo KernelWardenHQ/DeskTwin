@@ -32,7 +32,7 @@ class PhoneFileListOptionsTests(unittest.TestCase):
     def test_legacy_request_defaults_to_unpaged_name_listing(self):
         self.assertEqual(
             winui_host.normalize_phone_file_list_options({"path": "Documents"}),
-            {"offset": 0, "limit": 0, "sort": "name", "search": ""},
+            {"offset": 0, "limit": 0, "sort": "name", "search": "", "recursive": False, "category": ""},
         )
 
     def test_paged_request_preserves_bounded_search_and_allowlisted_sort(self):
@@ -43,7 +43,7 @@ class PhoneFileListOptionsTests(unittest.TestCase):
                 "sort": "modified",
                 "search": "report",
             }),
-            {"offset": 150, "limit": 150, "sort": "modified", "search": "report"},
+            {"offset": 150, "limit": 150, "sort": "modified", "search": "report", "recursive": False, "category": ""},
         )
         normalized = winui_host.normalize_phone_file_list_options({"sort": "unsupported"})
         self.assertEqual(normalized["sort"], "name")

@@ -98,18 +98,28 @@ object ManualChatManager {
                 }
             }
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: okhttp3.Response?) {
-                if (chatActive && generation == chatGeneration) handler.post {
-                    if (!chatActive || generation != chatGeneration) return@post
-                    reconnectRunnable?.let(handler::removeCallbacks)
-                    val retry = Runnable {
-                        reconnectRunnable = null
-                        if (chatActive && generation == chatGeneration) openManualChat()
-                    }
-                    reconnectRunnable = retry
-                    handler.postDelayed(retry, 2_000)
-                }
+                scheduleChatReconnect(generation)
+            }
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                // A normal (clean) close from the server ends in onClosed, not
+                // onFailure; without this the chat channel stayed disconnected
+                // until the user restarted it manually.
+                scheduleChatReconnect(generation)
             }
         })
+    }
+
+    private fun scheduleChatReconnect(generation: Int) {
+        if (chatActive && generation == chatGeneration) handler.post {
+            if (!chatActive || generation != chatGeneration) return@post
+            reconnectRunnable?.let(handler::removeCallbacks)
+            val retry = Runnable {
+                reconnectRunnable = null
+                if (chatActive && generation == chatGeneration) openManualChat()
+            }
+            reconnectRunnable = retry
+            handler.postDelayed(retry, 2_000)
+        }
     }
 
     fun stop() {

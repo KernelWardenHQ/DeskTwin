@@ -44,7 +44,10 @@ class DeskTwinConfig:
     targets: list[ScanTarget] = field(default_factory=list)
     ignored_extensions: list[str] = field(default_factory=lambda: DEFAULT_IGNORED_EXTENSIONS.copy())
     ignored_folders: list[str] = field(default_factory=lambda: DEFAULT_IGNORED_FOLDERS.copy())
-    hash_files_larger_than_mb: int = 0   # 0 = يعمل hash لكل الملفات بغض النظر عن الحجم
+    # (كان فيه حقل hash_files_larger_than_mb هنا - ميت تمامًا: مفيش أي
+    # قارئ له بره الملف ده، والحد الفعلي المستخدم هو hash_size_limit_mb.
+    # اتشال عشان ميخدعش أي إعداد مستقبلي. ملفات الإعداد القديمة اللي فيها
+    # المفتاح هتتجاهله عادي.)
     hash_size_limit_mb: int = 500        # فوق الحجم ده، ميعملش hash (تكلفة عالية)
 
     # النطاق الآمن الافتراضي: الموبايل يشوف بس الـ targets المحددة صراحة.
@@ -101,7 +104,6 @@ class DeskTwinConfig:
             "targets": [asdict(t) for t in self.targets],
             "ignored_extensions": self.ignored_extensions,
             "ignored_folders": self.ignored_folders,
-            "hash_files_larger_than_mb": self.hash_files_larger_than_mb,
             "hash_size_limit_mb": self.hash_size_limit_mb,
             "share_entire_device": self.share_entire_device,
         }
@@ -119,7 +121,6 @@ class DeskTwinConfig:
         cfg = cls(
             ignored_extensions=data.get("ignored_extensions", DEFAULT_IGNORED_EXTENSIONS.copy()),
             ignored_folders=data.get("ignored_folders", DEFAULT_IGNORED_FOLDERS.copy()),
-            hash_files_larger_than_mb=data.get("hash_files_larger_than_mb", 0),
             hash_size_limit_mb=data.get("hash_size_limit_mb", 500),
             share_entire_device=data.get("share_entire_device", False),
         )
